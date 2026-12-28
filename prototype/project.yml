@@ -1,0 +1,156 @@
+# FlClash iOS 第一阶段原型工程（XcodeGen）
+#
+# 结构约定（与 App/、Tunnel/ 源码子任务对齐，改名须同步改这里与 workflow 验包）：
+#   App/    主 App 源码（SwiftUI），entitlements: App/FlClash.entitlements
+#   Tunnel/ Packet Tunnel 扩展源码，entitlements: Tunnel/FlClashTunnel.entitlements
+#           扩展主类须为 PacketTunnelProvider（NSExtensionPrincipalClass 指向它）
+#   build/concord/libconcord_ios.a  CI 现场构建的 Concord iOS 静态库（不入仓）
+#   Tunnel/Geo/                     CI 下载的 geo 种子数据（不入仓，见 workflow）
+#
+# 架构约束（第零阶段真机结论）：App Group 容器不可访问，主 App 与扩展
+# 不依赖 App Group 共享数据，配置经 providerConfiguration 下发、
+# 运行时通信经 sendProviderMessage / handleAppMessage。
+# 因此 entitlements 不应再声明 application-groups（声明了也不生效，
+# 还可能让签名工具误判）；只保留 packet-tunnel-provider + allow-vpn，
+# 主 App 如需 increased-memory-limit 由源码侧 entitlements 决定。
+#
+# 生成：xcodegen generate（在 prototype/ 目录内，CI 与本地同）
+# 构建：xcodebuild -project FlClashPrototype.xcodeproj -scheme FlClashPrototype
+#         -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
+name: FlClashPrototype
+options:
+  bundleIdPrefix: com.lalve
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    # 只出真机 arm64：Concord 静态库只有 aarch64-apple-ios，
+    # 模拟器切片不存在，写死可避免 CI 误编 x86_64/simulator 链接失败。
+    ARCHS: arm64
+    VALID_ARCHS: arm64
+    # 原型期保留符号表：workflow 验包要用 nm 在 appex 二进制里查
+    # concord_start，strip 后该符号不在动态符号表、nm 查不到会误报失败。
+    # 代价是包体多几 MB；正式版再开 strip，并把 nm 门移到静态库上。
+    STRIP_INSTALLED_PRODUCT: "NO"
+    COPY_PHASE_STRIP: "NO"
+    DEAD_CODE_STRIPPING: "YES"
+targets:
+  FlClashPrototype:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+          - README.md
+    dependencies:
+      # 扩展 embed 进主 App（PlugIns/FlClashPrototypeTunnel.appex）
+      - target: FlClashPrototypeTunnel
+        embed: true
+      - sdk: NetworkExtension.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lalve.livecontainer
+        PRODUCT_NAME: FlClashPrototype
+        CODE_SIGN_ENTITLEMENTS: App/FlClash.entitlements
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: FlClash
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
+          - en
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+  FlClashPrototypeTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Tunnel
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+          - README.md
+          # geo 种子单独作资源声明（见下），避免被当源码重复处理
+          - "Geo/**"
+      # geo 种子数据：CI 下载到 Tunnel/Geo/ 后生成工程，
+      # 文件平铺进 appex 根目录。扩展首启须把它们拷到核心 home 目录
+      # （appex 内只读，Concord 从 home 目录读 Country.mmdb / GeoSite.dat；
+      # 缺失时它会按 geox-url 自行下载，但隧道未起时下载链路不可靠，
+      # 不能把首启正确性押在自下载上）。
+      # optional: 本地没下 geo 时也能生成工程（只是包内无种子，CI 会下）。
+      # 不用 folder reference（那会把 Geo/ 目录整体拷进 appex）；
+      # 普通资源组在生成时枚举文件，Copy Bundle Resources 平铺到 appex 根。
+      - path: Tunnel/Geo
+        buildPhase: resources
+        optional: true
+    dependencies:
+      - sdk: NetworkExtension.framework
+      # Concord 核心（bins/ios，staticlib）。路径约定：CI 产出后放到
+      # prototype/build/concord/libconcord_ios.a，本地构建同位置放。
+      - framework: build/concord/libconcord_ios.a
+        embed: false
+      # Rust / BoringSSL / 网络栈常见系统依赖。tbd 桩链接无体积代价；
+      # 首轮 CI 链接日志确认后可再裁剪，宁多勿缺（缺一个就是整轮失败）。
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CFNetwork.framework
+      - sdk: Network.framework
+      - sdk: libc++.tbd
+      - sdk: libresolv.tbd
+      - sdk: libz.tbd
+      - sdk: libsqlite3.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lalve.livecontainer.tunnel
+        PRODUCT_NAME: FlClashPrototypeTunnel
+        CODE_SIGN_ENTITLEMENTS: Tunnel/FlClashTunnel.entitlements
+        SKIP_INSTALL: "YES"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/build/concord"
+        # 若 Tunnel/ 下放了 Swift 桥接头（*Bridging-Header.h），
+        # workflow 会自动探测并以命令行变量覆盖此项；此处不写死，
+        # 避免指向不存在的文件导致本地/CI 生成后直接编译失败。
+        # SWIFT_OBJC_BRIDGING_HEADER: Tunnel/Concord-Bridging-Header.h
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: FlClash Tunnel
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+schemes:
+  FlClashPrototype:
+    build:
+      targets:
+        FlClashPrototype: all
+    run:
+      config: Debug
+    archive:
+      config: Release

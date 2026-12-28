@@ -1,0 +1,427 @@
+import Foundation
+import os
+
+// MARK: - Concord C ABI 声明
+//
+// 与上游 concord-net/concord @ 7305c410cbba7d09e75aef7f9e74c8cf85f375c3 对齐：
+// - bins/ios/src/abi.rs：concord_start / concord_memory_pressure（ConcordIosOptions）
+// - crates/ffi/src/abi.rs：concord_open_callback / concord_send / concord_close /
+//   concord_adopt_fd（concord_open 是 Dart port 版，iOS 宿主不用）
+// 链接方式：扩展 target 链接 libconcord_ios.a（staticlib），符号用 @_silgen_name
+// 直接声明，不需要 bridging header。Rust `bool` 即 C `_Bool`，`usize` 即 64 位 Int。
+
+/// `ConcordIosOptions` 的 C 布局：u32 worker_threads（偏移 0）、
+/// u64 memory_limit（偏移 8）、u64 memory_safety_margin（偏移 16），共 24 字节。
+/// 字段为 0 表示用核心 iOS profile 的默认值（2 个 worker、内存上限 44 MiB、
+/// 安全余量 6 MiB）。Swift struct 布局不保证与 C 一致，故手工按偏移写缓冲。
+struct ConcordIosOptions {
+    var workerThreads: UInt32 = 0
+    var memoryLimit: UInt64 = 0
+    var memorySafetyMargin: UInt64 = 0
+
+    /// 核心只在 concord_start 调用期间读 options，缓冲用完即释放。
+    func withCBuffer<T>(_ body: (UnsafeRawPointer) throws -> T) rethrows -> T {
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 24, alignment: 8)
+        defer { buffer.deallocate() }
+        _ = buffer.initializeMemory(as: UInt8.self, repeating: 0)
+        buffer.storeBytes(of: workerThreads, toByteOffset: 0, as: UInt32.self)
+        buffer.storeBytes(of: memoryLimit, toByteOffset: 8, as: UInt64.self)
+        buffer.storeBytes(of: memorySafetyMargin, toByteOffset: 16, as: UInt64.self)
+        return try body(UnsafeRawPointer(buffer.baseAddress!))
+    }
+}
+
+/// 启动核心。进程内只真正启动一次，后续调用只报告是否在跑（options 被忽略）。
+/// 返回 0 = 核心在跑，-1 = 启动失败。
+@_silgen_name("concord_start")
+private func concord_start(_ options: UnsafeRawPointer?) -> Int32
+
+/// 系统内存压力：0 无、2 warning、3 critical（与 core.setPressure 同口径）。
+/// 核心未启动时无操作。
+@_silgen_name("concord_memory_pressure")
+private func concord_memory_pressure(_ level: Int32)
+
+/// 打开一个 JSON-RPC 会话，核心消息经 deliver 回调逐条送达（核心线程上串行调用，
+/// 字节只在回调期间有效）。deliver 返回 false 表示宿主已消失，会话随之结束。
+/// release 在核心不再持有会话时以 context 调用一次；核心未启动导致返回 0 时立即调用。
+@_silgen_name("concord_open_callback")
+private func concord_open_callback(
+    _ deliver: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int) -> Bool,
+    _ context: UnsafeMutableRawPointer?,
+    _ release: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
+) -> UInt64
+
+/// 往会话送一条完整消息。返回 1 = 已收，0 = 会话不存在。
+@_silgen_name("concord_send")
+private func concord_send(_ session: UInt64, _ data: UnsafePointer<UInt8>?, _ len: Int) -> Int32
+
+/// 结束会话，取消它发起的一切。重复关无害。
+@_silgen_name("concord_close")
+private func concord_close(_ session: UInt64)
+
+/// 把 fd 交给核心，核心负责关闭它。返回句柄，tun.start 以
+/// {"kind":"inherited","handle":…} 引用；返回 0 = 核心未启动，fd 已被关闭。
+/// 注意：调用即转移所有权，宿主自己的 fd 必须先 dup 一份再交。
+@_silgen_name("concord_adopt_fd")
+private func concord_adopt_fd(_ fd: Int32) -> UInt64
+
+private func concordDeliver(
+    _ context: UnsafeMutableRawPointer?,
+    _ data: UnsafePointer<UInt8>?,
+    _ len: Int
+) -> Bool {
+    guard let context else { return false }
+    let core = Unmanaged<ConcordCore>.fromOpaque(context).takeUnretainedValue()
+    guard let data, len > 0 else { return true }
+    core.handleIncoming(Data(bytes: data, count: len))
+    return true
+}
+
+private func concordRelease(_ context: UnsafeMutableRawPointer?) {
+    guard let context else { return }
+    Unmanaged<ConcordCore>.fromOpaque(context).release()
+}
+
+enum ConcordError: LocalizedError {
+    case coreNotStarted
+    case sessionOpenFailed
+    case sendFailed(method: String)
+    case timeout(method: String)
+    case rpc(code: Int, message: String)
+    case badResponse(method: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .coreNotStarted:
+            return "Concord 核心启动失败（concord_start 返回 -1）"
+        case .sessionOpenFailed:
+            return "打开 Concord 会话失败（concord_open_callback 返回 0，核心未启动）"
+        case .sendFailed(let method):
+            return "向核心发送 \(method) 失败（会话已结束）"
+        case .timeout(let method):
+            return "核心调用 \(method) 超时"
+        case .rpc(_, let message):
+            return message
+        case .badResponse(let method):
+            return "核心对 \(method) 的响应无法解析"
+        }
+    }
+}
+
+/// Concord 核心的 Swift 封装：一个进程级核心 + 一个 JSON-RPC 会话。
+///
+/// 线程模型：deliver 回调在核心线程上串行到达；所有共享状态用一把 NSLock 保护，
+/// continuation 在锁外 resume。call/callStream 可从任意队列并发调用。
+final class ConcordCore: @unchecked Sendable {
+    static let shared = ConcordCore()
+
+    private let logger = Logger(subsystem: "com.lalve.livecontainer.tunnel", category: "concord")
+    private let lock = NSLock()
+
+    private var coreStarted = false
+    private var session: UInt64 = 0
+    private var nextRequestID: UInt64 = 0
+    /// 等待响应的 unary / stream 首响应，键为请求 id。值为 result 的原始 JSON。
+    private var pending: [UInt64: CheckedContinuation<Data, Error>] = [:]
+    /// 已发出、等首响应回来再绑 sub 的流 handler，键为请求 id。
+    private var pendingStreams: [UInt64: @Sendable ([Data]) -> Void] = [:]
+    /// 已绑定的流 handler，键为核心分配的 sub。
+    private var streamHandlers: [UInt64: @Sendable ([Data]) -> Void] = [:]
+    /// 最近日志（核心 log.watch 事件 + 宿主自己记的行），环形保留。
+    private var logLines: [String] = []
+    private let logCapacity = 500
+
+    private init() {}
+
+    // MARK: 启动与会话
+
+    /// 启动核心（幂等）。options 只在进程内第一次真正启动时生效。
+    func startCore(options: ConcordIosOptions = ConcordIosOptions()) throws {
+        lock.lock()
+        let already = coreStarted
+        lock.unlock()
+        if already { return }
+        let rc = options.withCBuffer { concord_start($0) }
+        guard rc == 0 else { throw ConcordError.coreNotStarted }
+        lock.lock()
+        coreStarted = true
+        lock.unlock()
+        appendLog("concord_start 成功")
+    }
+
+    var isCoreStarted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return coreStarted
+    }
+
+    /// 打开会话并完成 core.hello 握手（协议版本 1）。已有会话时直接复用。
+    /// 返回 hello 的 result 对象（server/platform/methods/engine 等）。
+    @discardableResult
+    func openSession(clientName: String, clientVersion: String) async throws -> [String: Any] {
+        lock.lock()
+        let existing = session
+        lock.unlock()
+        if existing != 0 {
+            // 会话复用时仍问一次 hello 拿最新 engine 状态；hello 由 RPC 层直接应答，
+            // 重复调用只更新 debug 能力标记，无副作用。
+            return try await hello(clientName: clientName, clientVersion: clientVersion)
+        }
+        // passRetained 与 concordRelease 配对：核心持有会话期间保住 self。
+        // open 失败（返回 0）时核心会立即调 release，引用随之平衡。
+        let context = Unmanaged.passRetained(self).toOpaque()
+        let opened = concord_open_callback(concordDeliver, context, concordRelease)
+        guard opened != 0 else { throw ConcordError.sessionOpenFailed }
+        lock.lock()
+        session = opened
+        lock.unlock()
+        appendLog("concord 会话已打开（session=\(opened)）")
+        return try await hello(clientName: clientName, clientVersion: clientVersion)
+    }
+
+    private func hello(clientName: String, clientVersion: String) async throws -> [String: Any] {
+        let result = try await call(
+            method: "core.hello",
+            params: [
+                "protocol": ["min": 1, "max": 1],
+                "client": ["name": clientName, "version": clientVersion],
+            ],
+            timeout: 10
+        )
+        return (try? JSONSerialization.jsonObject(with: result) as? [String: Any]) ?? [:]
+    }
+
+    /// 关闭会话：取消全部订阅与在途请求。核心进程本身没有停止 API，
+    /// concord_start 进程内只启动一次；扩展进程被系统回收后自然归零。
+    func closeSession() {
+        lock.lock()
+        let current = session
+        session = 0
+        let waiting = pending
+        pending.removeAll()
+        pendingStreams.removeAll()
+        streamHandlers.removeAll()
+        lock.unlock()
+        if current != 0 {
+            concord_close(current)
+        }
+        for (_, continuation) in waiting {
+            continuation.resume(throwing: ConcordError.sendFailed(method: "session.close"))
+        }
+    }
+
+    // MARK: fd 与内存压力
+
+    /// 把 fd 交给核心并返回 tun.start 要用的句柄。调用即转移所有权：
+    /// 传进来的 fd 之后由核心关闭，调用方不得再用（宿主自己的 fd 先 dup）。
+    func adoptFD(_ fd: Int32) -> UInt64 {
+        concord_adopt_fd(fd)
+    }
+
+    /// 转发系统内存压力：0 无、2 warning、3 critical。
+    func setMemoryPressure(level: Int32) {
+        concord_memory_pressure(level)
+    }
+
+    // MARK: JSON-RPC 调用
+
+    /// unary 调用，返回 result 的原始 JSON Data。
+    func call(method: String, params: [String: Any], timeout: TimeInterval = 30) async throws -> Data {
+        try await sendRequest(method: method, params: params, timeout: timeout)
+    }
+
+    /// stream 调用（log.watch / traffic.watch / engine.state 等）：
+    /// 首响应 result 为 {"sub":N,"snapshot":…?}，之后事件以 $/event 通知到达，
+    /// 每批事件的 data 数组逐个以原始 JSON Data 交给 onEvent。
+    /// 返回 (请求 id, sub, snapshot 原始 JSON?)；取消用 cancelStream(requestID:)。
+    /// params 里可带 WatchOptions 字段（credit/maxBatchMs/maxBatchBytes，扁平合并）；
+    /// 本封装每收到一批事件自动回 $/credit 补 1 个额度。
+    func callStream(
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval = 30,
+        onEvent: @escaping @Sendable ([Data]) -> Void
+    ) async throws -> (requestID: UInt64, sub: UInt64, snapshot: Data?) {
+        // 先占请求 id 并登记 handler，首响应在 deliver 里绑 sub，
+        // 保证事件到达时 handler 已就位（deliver 串行，首响应必先于事件）。
+        let requestID = reserveRequestID()
+        lock.lock()
+        pendingStreams[requestID] = onEvent
+        lock.unlock()
+        do {
+            let result = try await sendRequest(
+                method: method, params: params, timeout: timeout,
+                reservedID: requestID
+            )
+            let object = (try? JSONSerialization.jsonObject(with: result) as? [String: Any]) ?? [:]
+            let sub = (object["sub"] as? NSNumber)?.uint64Value ?? 0
+            var snapshot: Data?
+            if let raw = object["snapshot"] {
+                snapshot = try? JSONSerialization.data(withJSONObject: raw, options: [.fragmentsAllowed])
+            }
+            return (requestID, sub, snapshot)
+        } catch {
+            lock.lock()
+            pendingStreams.removeValue(forKey: requestID)
+            lock.unlock()
+            throw error
+        }
+    }
+
+    /// 取消一个 stream 订阅（$/cancel 以原请求 id 命名）。
+    func cancelStream(requestID: UInt64) {
+        sendNotification(method: "$/cancel", params: ["id": NSNumber(value: requestID)])
+    }
+
+    private func reserveRequestID() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        nextRequestID += 1
+        return nextRequestID
+    }
+
+    private func sendRequest(
+        method: String,
+        params: [String: Any],
+        timeout: TimeInterval,
+        reservedID: UInt64? = nil
+    ) async throws -> Data {
+        let requestID = reservedID ?? reserveRequestID()
+        let envelope: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": NSNumber(value: requestID),
+            "method": method,
+            "params": params,
+        ]
+        let payload = try JSONSerialization.data(withJSONObject: envelope)
+
+        lock.lock()
+        let currentSession = session
+        lock.unlock()
+        guard currentSession != 0 else { throw ConcordError.sendFailed(method: method) }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            pending[requestID] = continuation
+            lock.unlock()
+
+            let sent = payload.withUnsafeBytes { raw -> Int32 in
+                concord_send(currentSession, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count)
+            }
+            if sent == 0 {
+                if let waiting = takePending(requestID) {
+                    waiting.resume(throwing: ConcordError.sendFailed(method: method))
+                }
+                return
+            }
+            // 超时兜底：谁先从 pending 取走 continuation 谁 resume，不会重复。
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self, let waiting = self.takePending(requestID) else { return }
+                self.lock.lock()
+                self.pendingStreams.removeValue(forKey: requestID)
+                self.lock.unlock()
+                waiting.resume(throwing: ConcordError.timeout(method: method))
+            }
+        }
+    }
+
+    private func sendNotification(method: String, params: [String: Any]) {
+        let envelope: [String: Any] = ["jsonrpc": "2.0", "method": method, "params": params]
+        guard let payload = try? JSONSerialization.data(withJSONObject: envelope) else { return }
+        lock.lock()
+        let currentSession = session
+        lock.unlock()
+        guard currentSession != 0 else { return }
+        _ = payload.withUnsafeBytes { raw -> Int32 in
+            concord_send(currentSession, raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count)
+        }
+    }
+
+    private func takePending(_ requestID: UInt64) -> CheckedContinuation<Data, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.removeValue(forKey: requestID)
+    }
+
+    // MARK: 入站消息（核心线程串行回调）
+
+    fileprivate func handleIncoming(_ data: Data) {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            logger.error("核心送来无法解析的消息（\(data.count) 字节）")
+            return
+        }
+        if let method = object["method"] as? String {
+            if method == "$/event" {
+                handleEvent(params: object["params"] as? [String: Any] ?? [:])
+            }
+            return
+        }
+        guard let requestID = (object["id"] as? NSNumber)?.uint64Value else {
+            // id 为 null 的错误响应（如 payload_too_large）无从对应到请求，记日志。
+            if let error = object["error"] as? [String: Any] {
+                appendLog("核心错误（无请求 id）：\(error["message"] as? String ?? "未知")")
+            }
+            return
+        }
+        guard let continuation = takePending(requestID) else { return }
+        if let error = object["error"] as? [String: Any] {
+            lock.lock()
+            pendingStreams.removeValue(forKey: requestID)
+            lock.unlock()
+            let code = (error["code"] as? NSNumber)?.intValue ?? -32603
+            let message = error["message"] as? String ?? "核心返回未知错误"
+            continuation.resume(throwing: ConcordError.rpc(code: code, message: message))
+            return
+        }
+        guard let result = object["result"] else {
+            continuation.resume(throwing: ConcordError.badResponse(method: "id=\(requestID)"))
+            return
+        }
+        // stream 首响应：把 handler 从请求 id 迁到 sub 名下，事件随后到达。
+        lock.lock()
+        if let handler = pendingStreams.removeValue(forKey: requestID),
+           let resultObject = result as? [String: Any],
+           let sub = (resultObject["sub"] as? NSNumber)?.uint64Value {
+            streamHandlers[sub] = handler
+        }
+        lock.unlock()
+        let resultData = (try? JSONSerialization.data(withJSONObject: result, options: [.fragmentsAllowed])) ?? Data("{}".utf8)
+        continuation.resume(returning: resultData)
+    }
+
+    private func handleEvent(params: [String: Any]) {
+        guard let sub = (params["sub"] as? NSNumber)?.uint64Value else { return }
+        // 补额度：每批回 1 个 credit，与初始 credit 叠加成滑动窗口。
+        sendNotification(method: "$/credit", params: ["sub": NSNumber(value: sub), "n": 1])
+        if params["resync"] as? Bool == true {
+            appendLog("核心流 sub=\(sub) 要求 resync（事件溢出），本原型不自动重订")
+            return
+        }
+        let events = (params["data"] as? [Any] ?? []).compactMap {
+            try? JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed])
+        }
+        lock.lock()
+        let handler = streamHandlers[sub]
+        lock.unlock()
+        handler?(events)
+    }
+
+    // MARK: 日志环形缓冲
+
+    func appendLog(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        lock.lock()
+        logLines.append("\(stamp) \(line)")
+        if logLines.count > logCapacity {
+            logLines.removeFirst(logLines.count - logCapacity)
+        }
+        lock.unlock()
+        logger.info("\(line, privacy: .public)")
+    }
+
+    func recentLogs(limit: Int = 200) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(logLines.suffix(max(0, limit)))
+    }
+}

@@ -1,20 +1,27 @@
 # HANDOFF
 
+## 2026-12-29 第一阶段隧道原型
+
+- 验证包真机通过：ESign 签独立 App，扩展子 ID 用同一描述文件被系统认、
+  VPN 已连接；App Group 容器不可访问，架构改 providerConfiguration +
+  sendProviderMessage，不依赖 App Group。
+- `prototype/` 原型：SwiftUI 主 App（订阅导入/启停/流量/代理组/日志）+
+  Packet Tunnel 扩展链接 Concord iOS 静态库（bins/ios，钉 7305c410），
+  geo 种子 Country.mmdb/GeoSite.dat 打进 appex 首启拷 home。
+- `docs/concord-ios-api.md`：核心 C ABI 与 JSON-RPC 控制面摸清记录。
+- workflow 以 `prototype/flclash-ios-prototype.yml.txt` 暂存，待补入
+  `.github/workflows/` 触发构建（连接器无 workflows 权限）。
+- ⚠️ 同 Bundle ID 覆盖 LiveContainer，装前备份容器。
+
 ## 2026-12-29 第零阶段三路构建结果
 
 - probe 验证包：run 52349444699 成功，FlClashProbe-unsigned.ipa 50000 字节，
   appex 在包内、双 Bundle ID 与 NSExtensionPointIdentifier 本地验包全对。
-  前两次 run（52343034078、52346208677）排队满 15 分钟被系统取消、无 runner
-  分配，失败记录待删。⚠️ 与 LiveContainer 同 Bundle ID，交付 kotiya 前必须
-  警告先备份容器数据、不要直接装。
-- core 核心：run 52343108257 成功，concord-ios（bins/ios，含 script/QuickJS）
-  一次编过 aarch64-apple-ios，libconcord_ios.a 116492088 字节（静态库未 strip），
-  导出 concord_start/concord_adopt_fd 等符号；Tailscale 库未为 iOS 构建，该功能不可用。
-- flutter 空壳：run 52343207252 结论 success 但各步全 failure——clone --recursive
-  卡在子模块 SSH URL（prism_ui 的 git@github.com: 在 CI 无密钥），pub get 起全灭，
-  空壳未验。修法：workflow clone 步前加
-  `git config --global url."https://github.com/".insteadOf "git@github.com:"`
-  （workflow 文件连接器改不了，待浏览器改后重触发）。
+- core 核心：run 52343108257 成功，concord-ios（含 script/QuickJS）一次编过
+  aarch64-apple-ios，libconcord_ios.a 116492088 字节（未 strip）；
+  Tailscale 库未为 iOS 构建，该功能不可用。
+- flutter 空壳：run 52351762112，关 build_assets 成功构建真机 .app 47.9MB；
+  默认 hooks 构建失败根因未钉死，native triple 表加 iOS 行是已知小改。
 
 ## 2026-12-29 迁移公开仓 main 布局
 
