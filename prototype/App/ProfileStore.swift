@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// 一份配置（订阅或手动导入的 YAML）。
@@ -12,6 +13,18 @@ struct Profile: Identifiable, Codable, Equatable {
     var updatedAt: Date
     /// 沙盒内 YAML 文件名（<uuid>.yaml）
     var fileName: String
+    /// 订阅流量信息（subscription-userinfo 响应头解析），无则 nil。
+    /// 旧版 index.json 没有这些键，可选字段解码兼容。
+    var uploadBytes: Int64?
+    var downloadBytes: Int64?
+    var totalBytes: Int64?
+    /// 到期时间（Unix 秒）。
+    var expireAt: Int64?
+
+    var usedBytes: Int64? {
+        guard uploadBytes != nil || downloadBytes != nil else { return nil }
+        return (uploadBytes ?? 0) + (downloadBytes ?? 0)
+    }
 }
 
 enum ProfileError: LocalizedError {
@@ -80,12 +93,13 @@ final class ProfileStore: ObservableObject {
               scheme == "http" || scheme == "https" else {
             throw ProfileError.badURL
         }
-        let yaml = try await download(url)
-        let fallbackName = url.host ?? "订阅配置"
+        let result = try await download(url)
+        let fallbackName = result.suggestedName ?? url.host ?? "订阅配置"
         return try save(
-            yaml: yaml,
+            yaml: result.yaml,
             name: name.trimmingCharacters(in: .whitespaces).isEmpty ? fallbackName : name,
-            sourceURL: trimmed
+            sourceURL: trimmed,
+            info: result.info
         )
     }
 
@@ -116,7 +130,8 @@ final class ProfileStore: ObservableObject {
         guard let source = profile.sourceURL, let url = URL(string: source) else {
             throw ProfileError.badURL
         }
-        let yaml = Self.normalize(try await download(url))
+        let result = try await download(url)
+        let yaml = Self.normalize(result.yaml)
         try validate(yaml)
         try yaml.write(
             to: directory.appendingPathComponent(profile.fileName),
@@ -124,8 +139,27 @@ final class ProfileStore: ObservableObject {
         )
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[index].updatedAt = Date()
+            if let info = result.info {
+                profiles[index].uploadBytes = info.upload
+                profiles[index].downloadBytes = info.download
+                profiles[index].totalBytes = info.total
+                profiles[index].expireAt = info.expire
+            }
             persistIndex()
         }
+    }
+
+    /// 更新全部订阅；逐份独立成败，返回失败清单（名称+原因），不中断其余。
+    func refreshAll() async -> [String] {
+        var failures: [String] = []
+        for profile in profiles where profile.sourceURL != nil {
+            do {
+                try await refresh(profile)
+            } catch {
+                failures.append("\(profile.name)：\(error.localizedDescription)")
+            }
+        }
+        return failures
     }
 
     // MARK: - 管理
@@ -170,7 +204,7 @@ final class ProfileStore: ObservableObject {
 
     // MARK: - 内部
 
-    private func save(yaml rawYAML: String, name: String, sourceURL: String?) throws -> Profile {
+    private func save(yaml rawYAML: String, name: String, sourceURL: String?, info: SubscriptionInfo? = nil) throws -> Profile {
         let yaml = Self.normalize(rawYAML)
         try validate(yaml)
         let id = UUID()
@@ -181,7 +215,9 @@ final class ProfileStore: ObservableObject {
         )
         let profile = Profile(
             id: id, name: name.trimmingCharacters(in: .whitespaces), sourceURL: sourceURL,
-            updatedAt: Date(), fileName: fileName
+            updatedAt: Date(), fileName: fileName,
+            uploadBytes: info?.upload, downloadBytes: info?.download,
+            totalBytes: info?.total, expireAt: info?.expire
         )
         profiles.append(profile)
         persistIndex()
@@ -227,25 +263,65 @@ final class ProfileStore: ObservableObject {
         guard hasKeyValue else { throw ProfileError.notYAML }
     }
 
-    private func download(_ url: URL) async throws -> String {
+    /// 下载订阅：带 Clash 系 UA（部分服务按 UA 下发格式），
+    /// 解析 subscription-userinfo（流量/到期）与 Content-Disposition 文件名。
+    private func download(_ url: URL) async throws -> DownloadResult {
         var request = URLRequest(url: url)
-        // 部分订阅服务按 UA 下发不同格式，标明是 Clash 系客户端。
-        request.setValue("FlClash-iOS", forHTTPHeaderField: "User-Agent")
+        request.setValue("FlClash-iOS/1.0 clash.meta", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 30
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                throw ProfileError.downloadFailed("服务器返回 HTTP \(http.statusCode)")
+            var info: SubscriptionInfo?
+            var suggestedName: String?
+            if let http = response as? HTTPURLResponse {
+                if !(200..<300).contains(http.statusCode) {
+                    throw ProfileError.downloadFailed("服务器返回 HTTP \(http.statusCode)")
+                }
+                if let header = http.value(forHTTPHeaderField: "subscription-userinfo") {
+                    info = SubscriptionInfo.parse(header)
+                }
+                if let disposition = http.value(forHTTPHeaderField: "Content-Disposition") {
+                    suggestedName = Self.fileName(fromContentDisposition: disposition)
+                }
             }
             guard let text = String(data: data, encoding: .utf8) else {
                 throw ProfileError.notYAML
             }
-            return text
+            return DownloadResult(yaml: text, info: info, suggestedName: suggestedName)
         } catch let error as ProfileError {
             throw error
         } catch {
             throw ProfileError.downloadFailed(error.localizedDescription)
         }
+    }
+
+    private static func fileName(fromContentDisposition value: String) -> String? {
+        // 形如 attachment; filename="xxx.yaml" 或 filename*=UTF-8''xxx.yaml
+        for part in value.split(separator: ";") {
+            let item = part.trimmingCharacters(in: .whitespaces)
+            if item.lowercased().hasPrefix("filename*=") {
+                let raw = String(item.dropFirst("filename*=".count))
+                let encoded = raw.split(separator: "'", maxSplits: 2).last.map(String.init) ?? raw
+                if let decoded = encoded.removingPercentEncoding {
+                    return Self.cleanProfileName(decoded)
+                }
+            }
+            if item.lowercased().hasPrefix("filename=") {
+                let raw = String(item.dropFirst("filename=".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                return Self.cleanProfileName(raw)
+            }
+        }
+        return nil
+    }
+
+    private static func cleanProfileName(_ raw: String) -> String? {
+        var name = raw
+        for ext in [".yaml", ".yml"] where name.lowercased().hasSuffix(ext) {
+            name = String(name.dropLast(ext.count))
+        }
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func loadIndex() {
@@ -271,4 +347,38 @@ final class ProfileStore: ObservableObject {
         formatter.dateFormat = "MM-dd HH:mm"
         return formatter.string(from: Date())
     }
+}
+
+/// subscription-userinfo 响应头：upload=..; download=..; total=..; expire=..
+struct SubscriptionInfo {
+    var upload: Int64?
+    var download: Int64?
+    var total: Int64?
+    var expire: Int64?
+
+    static func parse(_ header: String) -> SubscriptionInfo? {
+        var info = SubscriptionInfo()
+        var found = false
+        for part in header.split(separator: ";") {
+            let pair = part.split(separator: "=", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            let key = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = Int64(pair[1].trimmingCharacters(in: .whitespaces))
+            guard let value else { continue }
+            switch key {
+            case "upload": info.upload = value; found = true
+            case "download": info.download = value; found = true
+            case "total": info.total = value; found = true
+            case "expire": info.expire = value; found = true
+            default: break
+            }
+        }
+        return found ? info : nil
+    }
+}
+
+private struct DownloadResult {
+    var yaml: String
+    var info: SubscriptionInfo?
+    var suggestedName: String?
 }

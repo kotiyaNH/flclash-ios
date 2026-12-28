@@ -1,19 +1,21 @@
 import SwiftUI
 
-/// FlClash iOS 第一阶段：SwiftUI 最小可用主 App。
-/// 第二阶段再上 Flutter 全量对齐原版界面；本阶段先把
-/// 「导入配置 → 开隧道 → 看流量/切节点/看日志」这条链走通。
+/// FlClash iOS 主 App：SwiftUI 复刻原版 Material 界面语言
+/// （首页/代理/配置/工具），核心在隧道扩展里经 Concord 运行。
 @main
 struct FlClashApp: App {
     @StateObject private var tunnel = TunnelManager()
     @StateObject private var profiles = ProfileStore()
+    @StateObject private var settings = AppSettings()
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(tunnel)
                 .environmentObject(profiles)
-                .tint(Theme.accent)
+                .environmentObject(settings)
+                .tint(Theme.primary)
+                .preferredColorScheme(settings.appearance.colorScheme)
         }
     }
 }

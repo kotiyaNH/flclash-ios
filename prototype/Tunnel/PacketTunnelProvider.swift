@@ -1,17 +1,25 @@
+import CoreFoundation
 import Foundation
 import Network
 import NetworkExtension
 import os
 
-/// FlClash iOS Packet Tunnel 扩展（原型第一阶段）。
+/// FlClash iOS Packet Tunnel 扩展。
 ///
 /// 架构约定（与主 App 对齐）：
 /// - 主 App com.lalve.livecontainer，扩展 com.lalve.livecontainer.tunnel。
-/// - 不依赖 App Group（签名后未生效）：配置 YAML 经
-///   NETunnelProviderProtocol.providerConfiguration 下发，键 yaml(String)、name(String)；
-///   控制/状态/流量/日志/切节点经 sendProviderMessage 的 JSON 协议（见 handleAppMessage）。
+/// - 不依赖 App Group（签名后未生效）：配置经
+///   NETunnelProviderProtocol.providerConfiguration 下发，键：
+///   yaml(String)、name(String)、mode(String? rule|global|direct)、
+///   selectedProxies([String:String]? 组名→节点名)、settings([String:Any]?，
+///   与 handleAppMessage 的 settings 命令同口径)。
+///   startTunnel options 同键兜底（selectedProxies/settings 需 plist 类型）。
+/// - 控制/状态/流量/日志/切节点/模式/连接/测速/设置经 sendProviderMessage
+///   的 JSON 协议（见 handleAppMessage 契约表）。
 /// - 流量面：setTunnelNetworkSettings 建 utun，dup 出 fd 交 Concord 核心
 ///   concord_adopt_fd，再以 tun.start {"kind":"inherited"} 让核心用户态栈接管。
+/// - 扩展内存约 50MB 上限：核心 options 用文档默认（2 worker / 44MiB 看门狗 /
+///   6MiB 余量），宿主侧所有缓存（日志/连接/流量/状态）都设上限。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: 与核心 TUN 栈对齐的网络参数
     //
@@ -34,6 +42,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         static let mtu = 1280
     }
 
+    /// 缓存上限（扩展约 50MB，核心看门狗 44MiB，宿主缓存必须小）。
+    private enum CacheLimit {
+        static let connections = 512
+        static let connectionsInResponse = 256
+        static let warnings = 20
+        static let delayMembers = 256
+        static let delayConcurrency = 4
+    }
+
+    private enum StreamKind: String, CaseIterable {
+        case log, traffic, engine, connection
+    }
+
     private let logger = Logger(subsystem: "com.lalve.livecontainer.tunnel", category: "provider")
     private let core = ConcordCore.shared
     private let stateLock = NSLock()
@@ -41,13 +62,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var profileName = ""
     private var startedAt: Date?
     private var tunRunning = false
+    /// 每次 start/stop 自增，旧一代的流回调/重订任务据此自我作废。
+    private var generation: UInt64 = 0
     /// engine.state 订阅缓存的最新 EngineStatus（原始 JSON 对象）。
     private var engineStatus: [String: Any]?
-    /// traffic.watch 缓存的最新 Traffic（up/down/totalUp/totalDown，字节/秒与累计）。
+    /// traffic.watch 缓存的最新 Traffic（只留 up/down/totalUp/totalDown）。
     private var latestTraffic: [String: Any]?
+    /// 当前模式缓存（启动参数/YAML/mode 命令/config.general 同步）。
+    private var currentMode: String?
+    /// 当前设置缓存（settings 命令响应口径：ipv6/lan/logLevel/…）。
+    private var currentSettings: [String: Any] = [:]
+    /// 当前选节点缓存（启动 selectedProxies/select 命令/config.general 同步）。
+    private var selectedProxies: [String: String] = [:]
+    /// 启动期非致命问题（patch 失败、订阅失败等），status 里如实带出。
+    private var startupWarnings: [String] = []
+    /// connection.watch 维护的连接表：id 字符串键 → 连接对象，order 为插入序。
+    private var connectionsByID: [String: [String: Any]] = [:]
+    private var connectionOrder: [String] = []
+    private var connectionTotals: [String: Any] = [:]
+    /// 已订阅流的请求 id（取消/去重用），键为 StreamKind.rawValue。
+    private var streamRequestIDs: [String: UInt64] = [:]
+    /// 正在订阅中的流（防 connections 命令与 resync 重订并发重复订阅）。
+    private var streamSubscribing: Set<String> = []
+
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var pathMonitor: NWPathMonitor?
     private var lastPathSignature: String?
+    private var pathWasUnsatisfied = false
+    private var pathNotifyWork: DispatchWorkItem?
 
     // MARK: 启动
 
@@ -61,21 +103,40 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(nil)
             } catch {
                 core.appendLog("隧道启动失败：\(error.localizedDescription)")
+                cleanupAfterFailedStart()
                 completionHandler(error)
             }
         }
     }
 
     private func start(options: [String: NSObject]?) async throws {
+        // 0. 新一代：作废旧流回调，取消旧订阅，清空上一轮缓存
+        //    （扩展进程被系统复用时核心与会话都还在，不能假设冷启动）。
+        let gen = beginGeneration()
+
         // 1. 读配置：providerConfiguration 为主，startTunnel options 兜底（同键名）。
         let providerConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
-        let yaml = (providerConfig?["yaml"] as? String) ?? (options?["yaml"] as? String)
-        let name = (providerConfig?["name"] as? String) ?? (options?["name"] as? String) ?? "FlClash"
+        func configValue(_ key: String) -> Any? {
+            providerConfig?[key] ?? options?[key]
+        }
+        let yaml = (configValue("configYAML") ?? configValue("yaml")) as? String
+        let name = (configValue("name") as? String) ?? "FlClash"
         guard let yaml, !yaml.isEmpty else {
             throw TunnelError.missingConfig
         }
+        let startupMode = (configValue("mode") as? String)?.lowercased()
+        if let startupMode, !Self.validModes.contains(startupMode) {
+            throw TunnelError.invalidMode(startupMode)
+        }
+        let startupSelection = Self.stringDictionary(
+            configValue("selectedProxies") ?? configValue("selections") ?? configValue("selected")
+        )
+        let startupSettings = Self.jsonDictionary(configValue("settings")) ?? [:]
+
         stateLock.lock()
         profileName = name
+        currentMode = startupMode ?? Self.modeFromYAML(yaml)
+        selectedProxies = startupSelection
         stateLock.unlock()
 
         // 2. 写扩展沙盒 home：核心 core.init 要 home 目录，config.apply 以
@@ -85,34 +146,118 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         try yaml.write(to: profileFile, atomically: true, encoding: .utf8)
         core.appendLog("配置「\(name)」已写入 \(profileFile.path)（\(yaml.utf8.count) 字节）")
 
-        // 3. 启动核心 + 会话握手。concord_start 进程内只真正启动一次，
-        //    扩展进程被复用时这里是空转，靠后面的 init/apply 刷新状态。
-        try core.startCore()
-        let hello = try await core.openSession(clientName: "FlClash iOS Tunnel", clientVersion: "0.1.0")
+        // 3. 启动核心 + 会话握手。options 显式写文档默认（2 worker、
+        //    44MiB 看门狗、6MiB 余量；扩展约 50MB 杀线，不要往上贴）。
+        //    concord_start 进程内只真正启动一次，复用时靠 init/apply 刷新。
+        try core.startCore(options: ConcordIosOptions(
+            workerThreads: 2,
+            memoryLimit: 44 * 1024 * 1024,
+            memorySafetyMargin: 6 * 1024 * 1024
+        ))
+        let hello = try await core.openSession(clientName: "FlClash iOS Tunnel", clientVersion: "0.2.0")
         if let engine = hello["engine"] as? [String: Any] {
             cacheEngineStatus(engine)
         }
         core.appendLog("core.hello 完成：\(hello["server"] ?? [:])")
 
-        // 4. 初始化 + 应用配置。apply 可能触发 provider/geo 下载，给足超时；
-        //    但 startTunnel 本身有系统时限，冷启动大配置的风险见 README。
+        // 4. 初始化 home。先订阅日志/流量/状态/连接再 apply，apply 期的
+        //    日志才不丢；订阅失败不拦启动（流量面优先），tun 起后再补订。
         _ = try await core.call(method: "core.init", params: ["home": home.path], timeout: 30)
-        let applied = try await core.call(
-            method: "config.apply",
-            params: ["source": ["whole": ["path": profileFile.path]]],
-            timeout: 120
-        )
-        core.appendLog("config.apply 完成：\(String(data: applied, encoding: .utf8) ?? "{}")")
+        await subscribeAllStreams(generation: gen)
 
-        // 5. 订阅日志/流量/引擎状态，喂 handleAppMessage 的缓存。
-        //    订阅失败不拦隧道启动（流量面优先），只记日志。
-        await subscribeStreams()
+        // 5. 应用配置。selectedProxies 走 apply 的 selection（核心口径，
+        //    与 profile 一起落 accepted 状态）；mode/settings 在 apply 后、
+        //    tun.start 前用 config.patch 热应用（serial 排队，顺序确定）。
+        //    apply 超时/被拒一律 fail-closed 报错，绝不落空配置直连泄漏流量。
+        var whole: [String: Any] = ["path": profileFile.path]
+        if !startupSelection.isEmpty {
+            whole["selection"] = startupSelection
+        }
+        do {
+            let applied = try await core.call(
+                method: "config.apply",
+                params: ["source": ["whole": whole]],
+                timeout: 90
+            )
+            core.appendLog("config.apply 完成：\(String(data: applied, encoding: .utf8) ?? "{}")")
+            if let object = Self.jsonDictionary(from: applied),
+               let warnings = object["warnings"] as? [Any] {
+                for warning in warnings.prefix(CacheLimit.warnings) {
+                    addWarning("config.apply warning：\(warning)")
+                }
+            }
+        } catch let error as ConcordError where error.isTimeout {
+            // 超时已由 ConcordCore 发 $/cancel；核心可能仍在下载 provider/geo。
+            // 不假装成功、不继续 tun.start（会排在 apply 后面一起超时）。
+            throw TunnelError.applyTimeout
+        } catch {
+            // selection 里的组/节点已不存在等情形：去掉 selection 重试一次，
+            // 再逐组 select 尽力恢复；profile 本身有硬伤则第二次仍失败并报错。
+            guard !startupSelection.isEmpty else { throw error }
+            core.appendLog("带 selection 的 config.apply 失败（\(error.localizedDescription)），去掉 selection 重试")
+            let applied = try await core.call(
+                method: "config.apply",
+                params: ["source": ["whole": ["path": profileFile.path]]],
+                timeout: 90
+            )
+            core.appendLog("config.apply（无 selection）完成：\(String(data: applied, encoding: .utf8) ?? "{}")")
+            addWarning("启动选节点未能随配置一起应用，已逐组恢复")
+            for (group, proxy) in startupSelection.sorted(by: { $0.key < $1.key }) {
+                do {
+                    _ = try await core.call(
+                        method: "proxy.select",
+                        params: ["group": group, "proxy": proxy],
+                        timeout: 10
+                    )
+                } catch {
+                    addWarning("恢复选节点 \(group)→\(proxy) 失败：\(error.localizedDescription)")
+                }
+            }
+        }
 
-        // 6. 下发系统网络设置（默认路由 + DNS 全匹配 + MTU，IPv4/IPv6 双栈）。
+        // 6. 启动期 mode/settings 热应用。先读 config.general 探明核心实际
+        //    字段（sniff 等字段名以核心为准，不猜），再拼 patch。
+        //    patch 失败不拦隧道（配置本身已生效），但记 warning 并在 status 暴露。
+        let general = await fetchGeneral()
+        var startupPatch: [String: Any] = [:]
+        if let startupMode {
+            startupPatch["mode"] = startupMode
+        }
+        if !startupSettings.isEmpty {
+            do {
+                let settingsPatch = try Self.buildSettingsPatch(startupSettings, general: general)
+                for (key, value) in settingsPatch { startupPatch[key] = value }
+            } catch {
+                addWarning("启动 settings 未应用：\(error.localizedDescription)")
+            }
+        }
+        if !startupPatch.isEmpty {
+            do {
+                _ = try await core.call(method: "config.patch", params: startupPatch, timeout: 15)
+                core.appendLog("启动 mode/settings 已应用：\(startupPatch.keys.sorted().joined(separator: ","))")
+            } catch {
+                addWarning("启动 mode/settings 应用失败：\(error.localizedDescription)")
+                // 合并 patch 失败时模式单独再试一次（模式是最常用的一项）。
+                if let startupMode, startupPatch.count > 1 {
+                    do {
+                        _ = try await core.call(
+                            method: "config.patch",
+                            params: ["mode": startupMode],
+                            timeout: 15
+                        )
+                    } catch {
+                        addWarning("启动模式 \(startupMode) 应用失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+            _ = await fetchGeneral()
+        }
+
+        // 7. 下发系统网络设置（默认路由 + DNS 全匹配 + MTU，IPv4/IPv6 双栈）。
         try await setTunnelNetworkSettings(makeNetworkSettings())
         core.appendLog("setTunnelNetworkSettings 完成")
 
-        // 7. 拿 utun fd：packetFlow 的 socket.fileDescriptor 是业界通行做法
+        // 8. 拿 utun fd：packetFlow 的 socket.fileDescriptor 是业界通行做法
         //    （WireGuard/sing-box 同款 KVC）。fd 所有权归 packetFlow，必须 dup
         //    一份再交核心——concord_adopt_fd 接管并负责关闭交过去的那份。
         let rawFD = try tunnelFileDescriptor()
@@ -126,8 +271,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             throw TunnelError.adoptFDFailed
         }
 
-        // 8. 核心接管 TUN。tun.start 成功即引擎进入 running（核心内部
-        //    start_admitted 连带 reconcile listeners），无需再 engine.start。
+        // 9. 核心接管 TUN。tun.start 成功即引擎进入 running（核心内部连带
+        //    reconcile listeners），无需再 engine.start。mtu/address/dns
+        //    必须与 NE 设置完全一致（核心不传 mtu 默认 9000，会对不上）。
         _ = try await core.call(
             method: "tun.start",
             params: [
@@ -143,9 +289,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         tunRunning = true
         startedAt = Date()
         stateLock.unlock()
+        // apply 前订阅失败的流（尤其 connection.watch）在引擎 running 后补订。
+        await subscribeAllStreams(generation: gen)
         startMemoryPressureMonitor()
         startPathMonitor()
-        core.appendLog("隧道已启动（配置「\(name)」，MTU \(TunnelNet.mtu)，双栈默认路由）")
+        core.appendLog("隧道已启动（配置「\(name)」，模式 \(currentModeSnapshot() ?? "rule")，MTU \(TunnelNet.mtu)，双栈默认路由）")
     }
 
     private func makeNetworkSettings() -> NEPacketTunnelNetworkSettings {
@@ -153,7 +301,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let ipv4 = NEIPv4Settings(addresses: [TunnelNet.ipv4Address], subnetMasks: [TunnelNet.ipv4Mask])
         ipv4.includedRoutes = [NEIPv4Route.default()]
-        // v1 不设 excludedRoutes：局域网流量也进隧道，由规则 DIRECT 放行，
+        // 不设 excludedRoutes：局域网流量也进隧道，由规则 DIRECT 放行，
         // 避免私网段排除与隧道 /30、fake-ip 段的路由优先级纠缠（见 README）。
         settings.ipv4Settings = ipv4
 
@@ -202,62 +350,301 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return home
     }
 
-    private func subscribeStreams() async {
-        // 日志：log.watch 事件 LogEntry{level,time,text} 进环形缓冲。
-        do {
-            _ = try await core.callStream(
-                method: "log.watch",
-                params: ["level": "info", "credit": 16],
-                timeout: 10
-            ) { [weak self] events in
-                for event in events {
-                    guard let object = (try? JSONSerialization.jsonObject(with: event)) as? [String: Any],
-                          let text = object["text"] as? String else { continue }
-                    let level = object["level"] as? String ?? "info"
-                    self?.core.appendLog("[\(level)] \(text)")
-                }
-            }
-        } catch {
-            core.appendLog("log.watch 订阅失败：\(error.localizedDescription)")
+    // MARK: 代际与缓存清理
+
+    /// 开始新一代启动：取消旧订阅、清缓存，返回代际号。
+    private func beginGeneration() -> UInt64 {
+        stateLock.lock()
+        generation += 1
+        let gen = generation
+        let oldStreams = Array(streamRequestIDs.values)
+        streamRequestIDs.removeAll()
+        streamSubscribing.removeAll()
+        tunRunning = false
+        startedAt = nil
+        engineStatus = nil
+        latestTraffic = nil
+        currentMode = nil
+        currentSettings = [:]
+        selectedProxies = [:]
+        startupWarnings = []
+        connectionsByID = [:]
+        connectionOrder = []
+        connectionTotals = [:]
+        lastPathSignature = nil
+        pathWasUnsatisfied = false
+        stateLock.unlock()
+        for requestID in oldStreams {
+            core.cancelStream(requestID: requestID)
         }
-        // 流量：traffic.watch 首响应 snapshot 即当前 Traffic，事件每秒一批。
+        return gen
+    }
+
+    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return gen == generation
+    }
+
+    private func cleanupAfterFailedStart() {
+        stopMonitors()
+        stateLock.lock()
+        generation += 1 // 作废流回调与待重订任务，失败后不再自动重订
+        tunRunning = false
+        startedAt = nil
+        let streams = Array(streamRequestIDs.values)
+        streamRequestIDs.removeAll()
+        streamSubscribing.removeAll()
+        stateLock.unlock()
+        for requestID in streams {
+            core.cancelStream(requestID: requestID)
+        }
+    }
+
+    private func addWarning(_ text: String) {
+        core.appendLog(text)
+        stateLock.lock()
+        startupWarnings.append(text)
+        if startupWarnings.count > CacheLimit.warnings {
+            startupWarnings.removeFirst(startupWarnings.count - CacheLimit.warnings)
+        }
+        stateLock.unlock()
+    }
+
+    private func currentModeSnapshot() -> String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentMode
+    }
+
+    // MARK: 流订阅（log/traffic/engine/connection，带 resync 重订）
+
+    private func subscribeAllStreams(generation gen: UInt64) async {
+        for kind in StreamKind.allCases {
+            await subscribeStream(kind, generation: gen)
+        }
+    }
+
+    private func subscribeStream(_ kind: StreamKind, generation gen: UInt64) async {
+        stateLock.lock()
+        let already = streamRequestIDs[kind.rawValue] != nil
+            || streamSubscribing.contains(kind.rawValue)
+        if !already { streamSubscribing.insert(kind.rawValue) }
+        stateLock.unlock()
+        guard !already, isCurrentGeneration(gen) else {
+            if !already {
+                stateLock.lock()
+                streamSubscribing.remove(kind.rawValue)
+                stateLock.unlock()
+            }
+            return
+        }
+        defer {
+            self.stateLock.lock()
+            self.streamSubscribing.remove(kind.rawValue)
+            self.stateLock.unlock()
+        }
+
+        let method: String
+        let params: [String: Any]
+        switch kind {
+        case .log:
+            method = "log.watch"
+            // 攒批 250ms + 小批上限，少唤醒、省内存；credit 滑动窗口 8 批。
+            params = ["level": "info", "credit": 8, "maxBatchMs": 250, "maxBatchBytes": 16384]
+        case .traffic:
+            method = "traffic.watch"
+            params = ["intervalMs": 1000, "credit": 4, "maxBatchMs": 1000, "maxBatchBytes": 4096]
+        case .engine:
+            method = "engine.state"
+            params = ["credit": 8, "maxBatchMs": 250, "maxBatchBytes": 8192]
+        case .connection:
+            method = "connection.watch"
+            params = ["credit": 8, "maxBatchMs": 250, "maxBatchBytes": 32768]
+        }
+
         do {
             let stream = try await core.callStream(
-                method: "traffic.watch",
-                params: ["intervalMs": 1000, "credit": 16],
-                timeout: 10
-            ) { [weak self] events in
-                if let last = events.last,
-                   let object = (try? JSONSerialization.jsonObject(with: last)) as? [String: Any] {
-                    self?.cacheTraffic(object)
+                method: method,
+                params: params,
+                timeout: 10,
+                onResync: { [weak self] in
+                    self?.handleStreamResync(kind, generation: gen)
                 }
+            ) { [weak self] events in
+                self?.handleStreamEvents(kind, generation: gen, events: events)
             }
-            if let snapshot = stream.snapshot,
-               let object = (try? JSONSerialization.jsonObject(with: snapshot)) as? [String: Any] {
+            guard isCurrentGeneration(gen) else {
+                core.cancelStream(requestID: stream.requestID)
+                return
+            }
+            stateLock.lock()
+            streamRequestIDs[kind.rawValue] = stream.requestID
+            stateLock.unlock()
+            if let snapshot = stream.snapshot {
+                handleStreamSnapshot(kind, generation: gen, snapshot: snapshot)
+            }
+        } catch {
+            // 订阅失败不拦隧道；connection 流会在 connections 命令时再补订。
+            core.appendLog("\(method) 订阅失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func handleStreamResync(_ kind: StreamKind, generation gen: UInt64) {
+        stateLock.lock()
+        streamRequestIDs.removeValue(forKey: kind.rawValue)
+        if kind == .connection {
+            connectionsByID = [:]
+            connectionOrder = []
+            connectionTotals = [:]
+        }
+        stateLock.unlock()
+        // 延迟 1 秒重订拿新快照；代际已变（stop/重启）则放弃。
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, self.isCurrentGeneration(gen) else { return }
+            await self.subscribeStream(kind, generation: gen)
+        }
+    }
+
+    private func handleStreamSnapshot(_ kind: StreamKind, generation gen: UInt64, snapshot: Data) {
+        guard isCurrentGeneration(gen) else { return }
+        switch kind {
+        case .traffic:
+            if let object = Self.jsonDictionary(from: snapshot) { cacheTraffic(object) }
+        case .engine:
+            if let object = Self.jsonDictionary(from: snapshot) { cacheEngineStatus(object) }
+        case .connection:
+            applyConnectionSnapshot(snapshot)
+        case .log:
+            break
+        }
+    }
+
+    private func handleStreamEvents(_ kind: StreamKind, generation gen: UInt64, events: [Data]) {
+        guard isCurrentGeneration(gen) else { return }
+        switch kind {
+        case .log:
+            for event in events {
+                guard let object = Self.jsonDictionary(from: event),
+                      let text = object["text"] as? String else { continue }
+                let level = object["level"] as? String ?? "info"
+                core.appendLog("[\(level)] \(text)")
+            }
+        case .traffic:
+            if let last = events.last, let object = Self.jsonDictionary(from: last) {
                 cacheTraffic(object)
             }
-        } catch {
-            core.appendLog("traffic.watch 订阅失败：\(error.localizedDescription)")
-        }
-        // 引擎状态：engine.state snapshot + 变更事件。
-        do {
-            let stream = try await core.callStream(
-                method: "engine.state",
-                params: ["credit": 16],
-                timeout: 10
-            ) { [weak self] events in
-                if let last = events.last,
-                   let object = (try? JSONSerialization.jsonObject(with: last)) as? [String: Any] {
-                    self?.cacheEngineStatus(object)
-                }
-            }
-            if let snapshot = stream.snapshot,
-               let object = (try? JSONSerialization.jsonObject(with: snapshot)) as? [String: Any] {
+        case .engine:
+            if let last = events.last, let object = Self.jsonDictionary(from: last) {
                 cacheEngineStatus(object)
             }
-        } catch {
-            core.appendLog("engine.state 订阅失败：\(error.localizedDescription)")
+        case .connection:
+            for event in events {
+                applyConnectionEvent(event)
+            }
         }
+    }
+
+    // MARK: 连接表缓存（connection.watch 快照 + 增量，形状容错）
+
+    /// 快照可能是 {connections:[…], uploadTotal, downloadTotal}、纯数组，
+    /// 或 {connections:{id:对象}}；三种都收，认不出的不猜。
+    private func applyConnectionSnapshot(_ data: Data) {
+        guard let raw = try? JSONSerialization.jsonObject(with: data) else { return }
+        var list: [[String: Any]] = []
+        var totals: [String: Any] = [:]
+        if let array = raw as? [Any] {
+            list = array.compactMap { $0 as? [String: Any] }
+        } else if let object = raw as? [String: Any] {
+            if let array = object["connections"] as? [Any] {
+                list = array.compactMap { $0 as? [String: Any] }
+            } else if let dict = object["connections"] as? [String: Any] {
+                list = dict.values.compactMap { $0 as? [String: Any] }
+            }
+            for key in ["uploadTotal", "downloadTotal", "totalUp", "totalDown"] {
+                if let value = object[key] as? NSNumber { totals[key] = value }
+            }
+        }
+        stateLock.lock()
+        connectionsByID = [:]
+        connectionOrder = []
+        connectionTotals = totals
+        stateLock.unlock()
+        for connection in list {
+            upsertConnection(connection)
+        }
+    }
+
+    /// 增量事件形状容错：{type|kind|event:"opened|closed|counters|ended|…",
+    /// connection:{…}|id|ids:[…], upload/download…}，或事件本身就是连接对象。
+    private func applyConnectionEvent(_ data: Data) {
+        guard let event = Self.jsonDictionary(from: data) else { return }
+        let type = ((event["type"] as? String) ?? (event["kind"] as? String)
+            ?? (event["event"] as? String) ?? "").lowercased()
+        let nested = (event["connection"] as? [String: Any]) ?? (event["conn"] as? [String: Any])
+
+        if type.contains("close") || type.contains("end") || type.contains("remove") {
+            var ids: [String] = []
+            if let rawIDs = event["ids"] as? [Any] {
+                ids = rawIDs.compactMap { Self.idString($0) }
+            }
+            if let id = Self.idString(event["id"] ?? event["connectionId"]) { ids.append(id) }
+            if let nested, let id = Self.connectionID(nested) { ids.append(id) }
+            for id in ids { removeConnection(id: id) }
+            return
+        }
+        if let nested {
+            upsertConnection(nested)
+            return
+        }
+        if type.contains("counter") || type.contains("traffic") || type.contains("update") {
+            guard let id = Self.idString(event["id"] ?? event["connectionId"]) else { return }
+            stateLock.lock()
+            if var existing = connectionsByID[id] {
+                for key in ["upload", "download", "up", "down", "uploadTotal", "downloadTotal"] {
+                    if let value = event[key] as? NSNumber { existing[key] = value }
+                }
+                connectionsByID[id] = existing
+            }
+            stateLock.unlock()
+            return
+        }
+        // 无 type 但带 id 的对象按连接本身处理（opened 的另一种形状）。
+        if Self.connectionID(event) != nil {
+            upsertConnection(event)
+        }
+    }
+
+    private func upsertConnection(_ connection: [String: Any]) {
+        guard let id = Self.connectionID(connection) else { return }
+        stateLock.lock()
+        if connectionsByID[id] == nil {
+            connectionOrder.append(id)
+        }
+        connectionsByID[id] = connection
+        // 上限 512：超了淘汰最旧的（连接表只是 UI 缓存，核心才是真相）。
+        while connectionOrder.count > CacheLimit.connections {
+            let oldest = connectionOrder.removeFirst()
+            connectionsByID.removeValue(forKey: oldest)
+        }
+        stateLock.unlock()
+    }
+
+    private func removeConnection(id: String) {
+        stateLock.lock()
+        connectionsByID.removeValue(forKey: id)
+        connectionOrder.removeAll { $0 == id }
+        stateLock.unlock()
+    }
+
+    private func trimConnections(keep: Int) {
+        stateLock.lock()
+        while connectionOrder.count > keep {
+            let oldest = connectionOrder.removeFirst()
+            connectionsByID.removeValue(forKey: oldest)
+        }
+        stateLock.unlock()
     }
 
     // MARK: 停止与生命周期
@@ -269,13 +656,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         core.appendLog("stopTunnel（reason rawValue=\(reason.rawValue)）")
         stopMonitors()
         stateLock.lock()
+        generation += 1 // 作废一切流回调与待重订任务
         tunRunning = false
         startedAt = nil
+        let streams = Array(streamRequestIDs.values)
+        streamRequestIDs.removeAll()
+        streamSubscribing.removeAll()
+        connectionsByID = [:]
+        connectionOrder = []
+        connectionTotals = [:]
+        latestTraffic = nil
         stateLock.unlock()
+        for requestID in streams {
+            core.cancelStream(requestID: requestID)
+        }
         Task {
             // 尽力而为、短超时：系统给 stop 的时间有限，卡住会被强杀。
-            // tun.stop 在 host_owns_tun 平台清 adopted fd 并关 TUN；
-            // engine.stop 再停 listeners。核心进程无停止 API，靠系统回收扩展进程。
+            // tun.stop 清 adopted fd 并关 TUN；engine.stop 再停 listeners。
+            // 核心进程无停止 API，靠系统回收扩展进程。
             _ = try? await core.call(method: "tun.stop", params: [:], timeout: 2)
             _ = try? await core.call(method: "engine.stop", params: [:], timeout: 2)
             core.closeSession()
@@ -284,13 +682,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
-        // 睡前主动释放可回收内存，降低被系统回收的概率；不等结果。
+        // 睡前主动释放可回收内存并瘦身日志，降低被系统回收的概率；不等结果。
+        core.trimLogs(keep: 200)
         Task { _ = try? await core.call(method: "core.releaseMemory", params: [:], timeout: 2) }
         completionHandler()
     }
 
     override func wake() {
         core.appendLog("wake")
+        stateLock.lock()
+        let running = tunRunning
+        stateLock.unlock()
+        guard running else { return }
+        // 醒来后解析器连接多半已失效，重置一次；接口变化另有 NWPathMonitor。
+        Task {
+            _ = try? await core.call(method: "network.reset", params: [:], timeout: 3)
+        }
     }
 
     // MARK: 内存压力与网络变化
@@ -303,11 +710,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         )
         source.setEventHandler { [weak self] in
             guard let self, let event = self.memoryPressureSource?.data else { return }
-            // 与 concord_memory_pressure 口径对齐：0 无、2 warning、3 critical。
+            // 三档与 concord_memory_pressure 口径对齐：0 无、2 warning、3 critical。
+            // 核心对 warning/critical 会收缩缓冲池并保持压力 60 秒自动降级，
+            // 宿主不用自己发恢复信号。
             let level: Int32 = event.contains(.critical) ? 3 : (event.contains(.warning) ? 2 : 0)
             self.core.setMemoryPressure(level: level)
-            if level > 0 {
-                self.core.appendLog("内存压力 level=\(level)，已通知核心收缩")
+            if level == 2 {
+                self.core.trimLogs(keep: 200)
+                self.core.appendLog("内存压力 warning，已通知核心收缩并瘦身日志")
+            } else if level == 3 {
+                self.core.trimLogs(keep: 50)
+                self.trimConnections(keep: 128)
+                self.core.appendLog("内存压力 critical，已通知核心收缩并瘦身缓存")
+                Task {
+                    _ = try? await self.core.call(
+                        method: "core.releaseMemory", params: [:], timeout: 2
+                    )
+                }
             }
         }
         memoryPressureSource = source
@@ -323,19 +742,50 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathMonitor?.cancel()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
+            self?.handlePathUpdate(path)
+        }
+        pathMonitor = monitor
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+    }
+
+    private func handlePathUpdate(_ path: NWPath) {
+        // 签名 = 接口集合（名+类型）+ 状态 + 双栈/计量属性，变化才通知核心。
+        let interfaces = path.availableInterfaces
+            .map { "\($0.name):\($0.type)" }
+            .sorted()
+            .joined(separator: ",")
+        let signature = "\(interfaces)|\(path.status)|v4=\(path.supportsIPv4)"
+            + "|v6=\(path.supportsIPv6)|exp=\(path.isExpensive)"
+        stateLock.lock()
+        let running = tunRunning
+        let previous = lastPathSignature
+        let wasUnsatisfied = pathWasUnsatisfied
+        if path.status != .satisfied {
+            // 断网期不通知核心关连接（可能是瞬时抖动），只记状态，
+            // 恢复 satisfied 时再统一通知接口已变。
+            pathWasUnsatisfied = true
+            stateLock.unlock()
+            return
+        }
+        pathWasUnsatisfied = false
+        lastPathSignature = signature
+        let changed = previous != nil && (previous != signature || wasUnsatisfied)
+        stateLock.unlock()
+        guard changed, running else { return }
+
+        // 去抖 800ms：Wi-Fi/蜂窝切换时路径会连跳几次，合并成一次通知。
+        pathNotifyWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            // 以接口集合+状态为签名，变化才通知核心（Wi-Fi/蜂窝切换等）：
-            // network.update 让核心关掉旧网络上的连接并重置解析器连接。
-            let signature = path.availableInterfaces.map { "\($0.type)" }.joined(separator: ",")
-                + "|\(path.status)"
             self.stateLock.lock()
-            let changed = self.lastPathSignature != nil && self.lastPathSignature != signature
-            let running = self.tunRunning
-            self.lastPathSignature = signature
+            let stillRunning = self.tunRunning
             self.stateLock.unlock()
-            guard changed, running else { return }
+            guard stillRunning else { return }
             self.core.appendLog("物理网络变化（\(signature)），通知核心 network.update")
             Task {
+                // NWPath 拿不到物理网络 DNS 服务器（系统只给隧道 DNS），
+                // 故不传 dnsServers（传空数组会清掉核心解析器配置）；
+                // interfaceChanged=true 让核心关旧连接、重置解析器连接。
                 _ = try? await self.core.call(
                     method: "network.update",
                     params: ["interfaceChanged": true],
@@ -343,26 +793,42 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 )
             }
         }
-        pathMonitor = monitor
-        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        pathNotifyWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8, execute: work)
     }
 
     private func stopMonitors() {
         stopMemoryPressureMonitor()
+        pathNotifyWork?.cancel()
+        pathNotifyWork = nil
         pathMonitor?.cancel()
         pathMonitor = nil
         stateLock.lock()
         lastPathSignature = nil
+        pathWasUnsatisfied = false
         stateLock.unlock()
     }
 
-    // MARK: 主 App 消息协议
+    // MARK: 主 App 消息协议（契约，命令名定死）
     //
-    // 请求：{"cmd":"status"|"traffic"|"logs"|"proxies"|"select",
-    //        "group":"…","name":"…","limit":200}
-    // 响应：{"ok":true, …字段平铺在顶层…} 或 {"ok":false,"error":"…"}
-    //（与主 App Models.swift 约定一致：status/traffic 字段在顶层，
-    //  logs 为 {"logs":[…]}，proxies 为核心 proxy.groups 原样含 groups 键）
+    // 请求 JSON（字段平铺）：
+    //   {"cmd":"status"}                                  状态（含 mode/settings/selectedProxies）
+    //   {"cmd":"traffic"}                                 {up,down,totalUp,totalDown}
+    //   {"cmd":"logs","limit":200}                        {logs:[String]}
+    //   {"cmd":"proxies"}                                 proxy.groups 原样 {order,groups,nodes}
+    //   {"cmd":"select","group":"…","name":"…"}           {changed,seq,group,name}（name 空串=清除）
+    //   {"cmd":"mode"} / {"cmd":"mode","mode":"rule"}     {mode,seq?}（rule|global|direct 热切换）
+    //   {"cmd":"connections"}                             {connections:[…],total,truncated,…}
+    //   {"cmd":"closeConnection","id":"…"}                {closed:1,id}
+    //   {"cmd":"closeAllConnections"}                     {closedAll:true}
+    //   {"cmd":"delay","name":"…","url":"…","timeout":5000}
+    //   {"cmd":"delay","group":"…","url":"…","timeout":5000}
+    //                                                     {name?,value?,group?,results:[{name,value,error?}]}
+    //                                                     value 毫秒，-1 超时，-2 失败（核心口径）
+    //   {"cmd":"settings"}                                {settings:{…},seq?} 读当前
+    //   {"cmd":"settings","ipv6":true,"lan":false,"sniff":true,"logLevel":"info",…}
+    //                                                     热应用可控项；不可控项整单回 error 不假装
+    // 响应 JSON：字段平铺顶层 {"ok":true,…}，错误 {"ok":false,"error":"…"}。
 
     override func handleAppMessage(
         _ messageData: Data,
@@ -375,7 +841,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func handleCommand(_ messageData: Data) async -> Data {
-        guard let request = (try? JSONSerialization.jsonObject(with: messageData)) as? [String: Any],
+        guard let request = Self.jsonDictionary(from: messageData),
               let cmd = request["cmd"] as? String else {
             return Self.response(ok: false, error: "请求不是含 cmd 的 JSON 对象")
         }
@@ -389,23 +855,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 stateLock.unlock()
                 return Self.response(ok: true, result: traffic ?? Self.zeroTraffic)
             case "logs":
-                let limit = (request["limit"] as? NSNumber)?.intValue ?? 200
+                let limit = Self.intValue(request["limit"]) ?? 200
                 return Self.response(ok: true, result: ["logs": core.recentLogs(limit: limit)])
             case "proxies":
                 let data = try await core.call(method: "proxy.groups", params: [:], timeout: 10)
                 return Self.response(ok: true, result: try Self.jsonObject(data))
             case "select":
-                guard let group = request["group"] as? String,
-                      let name = request["name"] as? String else {
-                    return Self.response(ok: false, error: "select 需要 group 与 name")
-                }
-                // 核心口径：proxy.select {group, proxy}，proxy 为空串表示清除选择。
-                let data = try await core.call(
-                    method: "proxy.select",
-                    params: ["group": group, "proxy": name],
-                    timeout: 10
+                return Self.response(ok: true, result: try await selectProxy(request))
+            case "mode":
+                return Self.response(ok: true, result: try await handleMode(request))
+            case "connections":
+                return Self.response(ok: true, result: await connectionsObject())
+            case "closeConnection":
+                return Self.response(ok: true, result: try await closeConnection(request))
+            case "closeAllConnections":
+                _ = try await core.call(
+                    method: "connection.close", params: ["all": true], timeout: 10
                 )
-                return Self.response(ok: true, result: try Self.jsonObject(data))
+                stateLock.lock()
+                let count = connectionOrder.count
+                connectionsByID = [:]
+                connectionOrder = []
+                stateLock.unlock()
+                return Self.response(ok: true, result: ["closedAll": true, "closed": count])
+            case "delay":
+                return Self.response(ok: true, result: try await handleDelay(request))
+            case "settings":
+                return Self.response(ok: true, result: try await handleSettings(request))
             default:
                 return Self.response(ok: false, error: "未知 cmd：\(cmd)")
             }
@@ -413,6 +889,454 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return Self.response(ok: false, error: error.localizedDescription)
         }
     }
+
+    // MARK: select / mode / settings
+
+    private func selectProxy(_ request: [String: Any]) async throws -> [String: Any] {
+        guard let group = request["group"] as? String, !group.isEmpty,
+              let name = request["name"] as? String else {
+            throw CommandError("select 需要 group 与 name（name 空串表示清除选择）")
+        }
+        // 核心口径：proxy.select {group, proxy}，proxy 为空串表示清除选择。
+        let data = try await core.call(
+            method: "proxy.select",
+            params: ["group": group, "proxy": name],
+            timeout: 10
+        )
+        var result = Self.jsonDictionary(from: data) ?? [:]
+        result["group"] = group
+        result["name"] = name
+        stateLock.lock()
+        if name.isEmpty {
+            selectedProxies.removeValue(forKey: group)
+        } else {
+            selectedProxies[group] = name
+        }
+        stateLock.unlock()
+        return result
+    }
+
+    private func handleMode(_ request: [String: Any]) async throws -> [String: Any] {
+        guard let rawMode = request["mode"] as? String else {
+            // 无参 = 查询：优先核心 config.general 真值，失败用缓存。
+            if let general = await fetchGeneral(), let mode = Self.modeFromGeneral(general) {
+                return ["mode": mode]
+            }
+            if let mode = currentModeSnapshot() {
+                return ["mode": mode]
+            }
+            throw CommandError("当前模式未知（核心未就绪）")
+        }
+        let mode = rawMode.lowercased()
+        guard Self.validModes.contains(mode) else {
+            throw CommandError("mode 只支持 rule/global/direct，收到：\(rawMode)")
+        }
+        let data = try await core.call(
+            method: "config.patch", params: ["mode": mode], timeout: 15
+        )
+        stateLock.lock()
+        currentMode = mode
+        stateLock.unlock()
+        var result: [String: Any] = ["mode": mode]
+        if let seq = Self.jsonDictionary(from: data)?["seq"] {
+            result["seq"] = seq
+        }
+        return result
+    }
+
+    private func handleSettings(_ request: [String: Any]) async throws -> [String: Any] {
+        // 字段可平铺在请求顶层，也可放在 settings 对象里。
+        var fields = Self.jsonDictionary(request["settings"]) ?? request
+        fields.removeValue(forKey: "cmd")
+        fields.removeValue(forKey: "settings")
+        if fields.isEmpty {
+            // 无参 = 查询当前设置（核心真值优先）。
+            if let general = await fetchGeneral() {
+                return ["settings": Self.settingsFromGeneral(general)]
+            }
+            stateLock.lock()
+            let cached = currentSettings
+            stateLock.unlock()
+            return ["settings": cached]
+        }
+        let general = await fetchGeneral()
+        // 任一不可控项整单拒绝，不部分应用后假装全成功。
+        let patch = try Self.buildSettingsPatch(fields, general: general)
+        guard !patch.isEmpty else {
+            throw CommandError("settings 没有可应用的字段")
+        }
+        let data = try await core.call(method: "config.patch", params: patch, timeout: 15)
+        var result: [String: Any] = [:]
+        if let seq = Self.jsonDictionary(from: data)?["seq"] {
+            result["seq"] = seq
+        }
+        // 回读核心真值确认；读不到就回请求值并标 confirmed=false，不假装已确认。
+        if let refreshed = await fetchGeneral() {
+            result["settings"] = Self.settingsFromGeneral(refreshed)
+            result["confirmed"] = true
+        } else {
+            result["settings"] = fields
+            result["confirmed"] = false
+        }
+        return result
+    }
+
+    /// settings 字段 → config.patch 参数。只映射文档明确可控项；
+    /// sniff 等字段名不明的，先探 config.general 里核心实际字段再映射，
+    /// 探不到就如实报错。宿主自有项（externalController/secret/内存上限）
+    /// 不经此通道改。
+    private static func buildSettingsPatch(
+        _ fields: [String: Any],
+        general: [String: Any]?
+    ) throws -> [String: Any] {
+        let generalDict = general.map { generalBody($0) } ?? [:]
+        var patch: [String: Any] = [:]
+        var unsupported: [String] = []
+        for key in fields.keys.sorted() {
+            guard let value = fields[key] else { continue }
+            switch key {
+            case "ipv6":
+                guard let flag = boolValue(value) else {
+                    throw CommandError("settings.ipv6 需要布尔值")
+                }
+                patch["ipv6"] = flag
+            case "lan", "allowLan":
+                guard let flag = boolValue(value) else {
+                    throw CommandError("settings.\(key) 需要布尔值")
+                }
+                // 文档口径 allowLan；核心 general 若只有 lan 则按核心字段名。
+                if generalDict["allowLan"] == nil, generalDict["lan"] != nil {
+                    patch["lan"] = flag
+                } else {
+                    patch["allowLan"] = flag
+                }
+            case "sniff", "sniffing":
+                guard let flag = boolValue(value) else {
+                    throw CommandError("settings.\(key) 需要布尔值")
+                }
+                if boolValue(generalDict["sniffing"]) != nil {
+                    patch["sniffing"] = flag
+                } else if generalDict["sniffer"] is [String: Any] {
+                    patch["sniffer"] = ["enable": flag]
+                } else if boolValue(generalDict["sniff"]) != nil {
+                    patch["sniff"] = flag
+                } else {
+                    unsupported.append(key)
+                }
+            case "mode":
+                guard let mode = (value as? String)?.lowercased(),
+                      validModes.contains(mode) else {
+                    throw CommandError("settings.mode 只支持 rule/global/direct")
+                }
+                patch["mode"] = mode
+            case "logLevel":
+                guard let level = (value as? String)?.lowercased(),
+                      ["silent", "error", "warning", "info", "debug"].contains(level) else {
+                    throw CommandError("settings.logLevel 只支持 silent/error/warning/info/debug")
+                }
+                patch["logLevel"] = level
+            case "mixedPort":
+                guard let port = intValue(value), (0...65535).contains(port) else {
+                    throw CommandError("settings.mixedPort 需要 0–65535 的整数")
+                }
+                patch["mixedPort"] = port
+            case "geoAutoUpdate":
+                guard let flag = boolValue(value) else {
+                    throw CommandError("settings.geoAutoUpdate 需要布尔值")
+                }
+                patch["geoAutoUpdate"] = flag
+            case "geoUpdateInterval":
+                guard let interval = intValue(value), interval >= 0 else {
+                    throw CommandError("settings.geoUpdateInterval 需要非负整数")
+                }
+                patch["geoUpdateInterval"] = interval
+            case "geoxUrl":
+                if value is [String: Any] || value is String {
+                    patch["geoxUrl"] = value
+                } else {
+                    throw CommandError("settings.geoxUrl 需要对象或字符串")
+                }
+            case "testUrl":
+                guard let url = value as? String, !url.isEmpty else {
+                    throw CommandError("settings.testUrl 需要非空字符串")
+                }
+                if let options = generalDict["options"] as? [String: Any],
+                   options["testUrl"] != nil {
+                    patch["options"] = ["testUrl": url]
+                } else if generalDict["testUrl"] != nil {
+                    patch["testUrl"] = url
+                } else {
+                    unsupported.append(key)
+                }
+            case "externalController", "external-controller", "secret",
+                 "host", "options", "memoryLimit", "memorySafetyMargin":
+                unsupported.append(key)
+            default:
+                // 未知字段：核心 general 里确有同名字段且为标量才透传，
+                // 核心 patch 若拒绝会以 RPC error 如实返回；没有就报不可控。
+                if let existing = generalDict[key],
+                   isScalar(existing), isScalar(value) {
+                    patch[key] = value
+                } else {
+                    unsupported.append(key)
+                }
+            }
+        }
+        if !unsupported.isEmpty {
+            throw CommandError(
+                "以下 settings 核心不可控或字段未知，未应用任何一项："
+                    + unsupported.joined(separator: ", ")
+            )
+        }
+        return patch
+    }
+
+    // MARK: connections / close
+
+    private func connectionsObject() async -> [String: Any] {
+        // 连接流没订上（如 apply 前订阅失败）时按需补订，拿到快照再回。
+        stateLock.lock()
+        let subscribed = streamRequestIDs[StreamKind.connection.rawValue] != nil
+        let gen = generation
+        stateLock.unlock()
+        if !subscribed {
+            await subscribeStream(.connection, generation: gen)
+        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let total = connectionOrder.count
+        let shownIDs = Array(connectionOrder.suffix(CacheLimit.connectionsInResponse))
+        var result: [String: Any] = [
+            "connections": shownIDs.compactMap { connectionsByID[$0] },
+            "total": total,
+            "truncated": total > shownIDs.count,
+        ]
+        for (key, value) in connectionTotals {
+            result[key] = value
+        }
+        return result
+    }
+
+    private func closeConnection(_ request: [String: Any]) async throws -> [String: Any] {
+        guard let rawID = request["id"], let id = Self.idString(rawID) else {
+            throw CommandError("closeConnection 需要 id")
+        }
+        // id 原样透传核心（字符串/数字都可能），缓存键用字符串化形式。
+        _ = try await core.call(
+            method: "connection.close", params: ["ids": [rawID]], timeout: 10
+        )
+        removeConnection(id: id)
+        return ["closed": 1, "id": rawID]
+    }
+
+    // MARK: delay（节点/组延迟测试）
+
+    private struct DelayResult: Sendable {
+        let index: Int
+        let name: String
+        let value: Int
+        let error: String?
+    }
+
+    private func handleDelay(_ request: [String: Any]) async throws -> [String: Any] {
+        let group = (request["group"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let name = (request["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        guard group != nil || name != nil else {
+            throw CommandError("delay 需要 name（单节点）或 group（整组）")
+        }
+        var url = (request["url"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if let url, !(url.hasPrefix("http://") || url.hasPrefix("https://")) {
+            throw CommandError("delay.url 只支持 http/https")
+        }
+        // timeout 口径毫秒（与原版一致），钳制 100–30000。
+        let timeoutMs = min(max(Self.intValue(request["timeout"]) ?? 5000, 100), 30000)
+        let expected = Self.intValue(request["expected"])
+
+        var members: [String] = []
+        if let name {
+            members = [name]
+        } else if let group {
+            let data = try await core.call(method: "proxy.groups", params: [:], timeout: 10)
+            guard let groupsObject = Self.jsonDictionary(from: data),
+                  let found = Self.groupMembers(groupsObject, group: group) else {
+                throw CommandError("找不到代理组：\(group)")
+            }
+            members = Array(found.members.prefix(CacheLimit.delayMembers))
+            if url == nil { url = found.testUrl }
+            guard !members.isEmpty else {
+                throw CommandError("代理组 \(group) 没有可测节点")
+            }
+        }
+
+        // 整组测速用 delay.test 逐节点并发（上限 4），不用形状未明的
+        // delay.run 流参数；单节点失败记 value=-2，不拖垮整组。
+        var results: [DelayResult] = []
+        var cursor = 0
+        while cursor < members.count {
+            let batch = Array(members[cursor..<min(cursor + CacheLimit.delayConcurrency, members.count)])
+            let batchStart = cursor
+            let batchResults = await withTaskGroup(of: DelayResult.self) { taskGroup in
+                for (offset, member) in batch.enumerated() {
+                    taskGroup.addTask { [weak self] in
+                        guard let self else {
+                            return DelayResult(index: batchStart + offset, name: member, value: -2, error: "扩展已停止")
+                        }
+                        return await self.testDelay(
+                            index: batchStart + offset, name: member,
+                            url: url, timeoutMs: timeoutMs, expected: expected
+                        )
+                    }
+                }
+                var collected: [DelayResult] = []
+                for await item in taskGroup {
+                    collected.append(item)
+                }
+                return collected
+            }
+            results.append(contentsOf: batchResults)
+            cursor += batch.count
+        }
+        results.sort { $0.index < $1.index }
+
+        let resultObjects: [[String: Any]] = results.map { item in
+            var object: [String: Any] = ["name": item.name, "value": item.value]
+            if let error = item.error { object["error"] = error }
+            if let url { object["url"] = url }
+            return object
+        }
+        var result: [String: Any] = ["results": resultObjects]
+        if let group { result["group"] = group }
+        if let name, let first = results.first {
+            result["name"] = name
+            result["value"] = first.value
+            if let error = first.error { result["error"] = error }
+        }
+        return result
+    }
+
+    private func testDelay(
+        index: Int, name: String, url: String?, timeoutMs: Int, expected: Int?
+    ) async -> DelayResult {
+        var params: [String: Any] = ["proxy": name, "timeout": timeoutMs]
+        if let url { params["url"] = url }
+        if let expected { params["expected"] = expected }
+        do {
+            // RPC 超时比测速超时多留 5 秒，核心回 -1（超时）而非 RPC 超时。
+            let data = try await core.call(
+                method: "delay.test", params: params,
+                timeout: TimeInterval(timeoutMs) / 1000 + 5
+            )
+            let object = Self.jsonDictionary(from: data) ?? [:]
+            let value = Self.intValue(object["value"]) ?? -2
+            return DelayResult(index: index, name: name, value: value, error: nil)
+        } catch {
+            return DelayResult(index: index, name: name, value: -2, error: error.localizedDescription)
+        }
+    }
+
+    /// 从 proxy.groups 结果里找组：groups 可能是 {组名:组对象} 或 [组对象]，
+    /// all 可能是 [节点名] 或 [{name}]；两种形状都收。
+    private static func groupMembers(
+        _ object: [String: Any], group: String
+    ) -> (members: [String], testUrl: String?)? {
+        var groupObject: [String: Any]?
+        if let dict = object["groups"] as? [String: Any] {
+            groupObject = dict[group] as? [String: Any]
+        } else if let array = object["groups"] as? [Any] {
+            for item in array {
+                if let candidate = item as? [String: Any],
+                   candidate["name"] as? String == group {
+                    groupObject = candidate
+                    break
+                }
+            }
+        }
+        guard let groupObject else { return nil }
+        var members: [String] = []
+        if let all = groupObject["all"] as? [Any] {
+            for item in all {
+                if let memberName = item as? String {
+                    members.append(memberName)
+                } else if let memberObject = item as? [String: Any],
+                          let memberName = memberObject["name"] as? String {
+                    members.append(memberName)
+                }
+            }
+        }
+        let testUrl = (groupObject["testUrl"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return (members, testUrl)
+    }
+
+    // MARK: config.general 同步
+
+    /// 读核心通用设置并同步 mode/settings/selectedProxies 缓存。
+    /// 失败返回 nil（调用方决定用缓存还是报错），不抛错。
+    @discardableResult
+    private func fetchGeneral() async -> [String: Any]? {
+        guard let data = try? await core.call(
+            method: "config.general", params: [:], timeout: 10
+        ), let object = Self.jsonDictionary(from: data) else {
+            return nil
+        }
+        stateLock.lock()
+        if let mode = Self.modeFromGeneral(object) {
+            currentMode = mode
+        }
+        let settings = Self.settingsFromGeneral(object)
+        if !settings.isEmpty {
+            currentSettings = settings
+        }
+        if let selections = Self.selectionsFromGeneral(object), !selections.isEmpty {
+            selectedProxies = selections
+        }
+        stateLock.unlock()
+        return object
+    }
+
+    /// config.general 形状容错：{general:{…},selections:{…},seq} 或平铺。
+    private static func generalBody(_ object: [String: Any]) -> [String: Any] {
+        (object["general"] as? [String: Any]) ?? object
+    }
+
+    private static func modeFromGeneral(_ object: [String: Any]) -> String? {
+        (generalBody(object)["mode"] as? String)?.lowercased()
+    }
+
+    private static func selectionsFromGeneral(_ object: [String: Any]) -> [String: String]? {
+        let raw = object["selections"] ?? object["selection"]
+            ?? generalBody(object)["selections"] ?? generalBody(object)["selection"]
+        let dict = stringDictionary(raw)
+        return dict.isEmpty ? nil : dict
+    }
+
+    /// general → settings 命令响应口径（allowLan 同时以 lan 别名带出）。
+    private static func settingsFromGeneral(_ object: [String: Any]) -> [String: Any] {
+        let body = generalBody(object)
+        var settings: [String: Any] = [:]
+        for key in ["ipv6", "logLevel", "mixedPort", "geoAutoUpdate",
+                    "geoUpdateInterval", "geoxUrl", "mode"] {
+            if let value = body[key] { settings[key] = value }
+        }
+        if let allowLan = body["allowLan"] {
+            settings["allowLan"] = allowLan
+            settings["lan"] = allowLan
+        } else if let lan = body["lan"] {
+            settings["lan"] = lan
+            settings["allowLan"] = lan
+        }
+        if let sniffing = body["sniffing"] {
+            settings["sniff"] = sniffing
+            settings["sniffing"] = sniffing
+        } else if let sniffer = body["sniffer"] as? [String: Any],
+                  let enable = sniffer["enable"] {
+            settings["sniff"] = enable
+        } else if let sniff = body["sniff"] {
+            settings["sniff"] = sniff
+        }
+        return settings
+    }
+
+    // MARK: status 与缓存
 
     private func statusObject() -> [String: Any] {
         stateLock.lock()
@@ -422,7 +1346,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "coreStarted": core.isCoreStarted,
             "name": profileName,
             "mtu": TunnelNet.mtu,
+            "connections": connectionOrder.count,
         ]
+        if let currentMode { status["mode"] = currentMode }
+        if !currentSettings.isEmpty { status["settings"] = currentSettings }
+        if !selectedProxies.isEmpty { status["selectedProxies"] = selectedProxies }
+        if !startupWarnings.isEmpty { status["warnings"] = startupWarnings }
         if let startedAt {
             status["startedAt"] = ISO8601DateFormatter().string(from: startedAt)
             status["uptimeSeconds"] = Int(Date().timeIntervalSince(startedAt))
@@ -440,8 +1369,119 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         "up": 0, "down": 0, "totalUp": 0, "totalDown": 0,
     ]
 
+    private func cacheEngineStatus(_ status: [String: Any]) {
+        stateLock.lock()
+        engineStatus = status
+        stateLock.unlock()
+    }
+
+    private func cacheTraffic(_ traffic: [String: Any]) {
+        // 只留四个数字字段，缓存大小恒定。
+        var filtered: [String: Any] = [:]
+        for key in ["up", "down", "totalUp", "totalDown"] {
+            if let value = traffic[key] as? NSNumber { filtered[key] = value }
+        }
+        guard !filtered.isEmpty else { return }
+        stateLock.lock()
+        latestTraffic = filtered
+        stateLock.unlock()
+    }
+
+    // MARK: JSON 小工具（类型明确，布尔与数字严格区分）
+
+    private static let validModes: Set<String> = ["rule", "global", "direct"]
+
     private static func jsonObject(_ data: Data) throws -> Any {
         try JSONSerialization.jsonObject(with: data)
+    }
+
+    private static func jsonDictionary(from data: Data) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// plist/JSON 字典 → JSON 安全字典（providerConfiguration 的 settings）。
+    private static func jsonDictionary(_ value: Any?) -> [String: Any]? {
+        guard let dict = value as? [String: Any] else { return nil }
+        var result: [String: Any] = [:]
+        for (key, item) in dict {
+            if let scalar = jsonSafe(item) { result[key] = scalar }
+        }
+        return result
+    }
+
+    private static func jsonSafe(_ value: Any) -> Any? {
+        switch value {
+        case is String, is NSNumber:
+            return value
+        case let array as [Any]:
+            return array.compactMap { jsonSafe($0) }
+        case let dict as [String: Any]:
+            return jsonDictionary(dict)
+        default:
+            return nil
+        }
+    }
+
+    private static func stringDictionary(_ value: Any?) -> [String: String] {
+        guard let dict = value as? [String: Any] else { return [:] }
+        var result: [String: String] = [:]
+        for (key, item) in dict {
+            if let string = item as? String, !key.isEmpty {
+                result[key] = string
+            }
+        }
+        return result
+    }
+
+    /// JSON/plist 布尔与数字同为 NSNumber，用 CF 类型严格区分，
+    /// 避免把 1 当 true 误应用设置。
+    private static func boolValue(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber else { return nil }
+        guard CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
+    private static func intValue(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let double = number.doubleValue
+        guard double == double.rounded(), abs(double) < 9_007_199_254_740_992 else {
+            return nil
+        }
+        return number.intValue
+    }
+
+    private static func isScalar(_ value: Any) -> Bool {
+        value is String || value is NSNumber
+    }
+
+    private static func idString(_ value: Any?) -> String? {
+        if let string = value as? String, !string.isEmpty { return string }
+        if let number = value as? NSNumber,
+           CFGetTypeID(number) != CFBooleanGetTypeID() {
+            return number.stringValue
+        }
+        return nil
+    }
+
+    private static func connectionID(_ connection: [String: Any]) -> String? {
+        idString(connection["id"] ?? connection["connectionId"])
+    }
+
+    /// YAML 顶层 mode: 扫描（只认行首无缩进的 mode 键，上限扫 200 行）。
+    private static func modeFromYAML(_ yaml: String) -> String? {
+        var scanned = 0
+        for line in yaml.split(separator: "\n", omittingEmptySubsequences: false) {
+            scanned += 1
+            if scanned > 200 { break }
+            guard line.hasPrefix("mode:") else { continue }
+            let value = line.dropFirst("mode:".count)
+                .trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                .lowercased()
+            if validModes.contains(value) { return value }
+        }
+        return nil
     }
 
     private static func response(ok: Bool, result: Any? = nil, error: String? = nil) -> Data {
@@ -455,20 +1495,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let error { object["error"] = error }
         return (try? JSONSerialization.data(withJSONObject: object))
             ?? Data("{\"ok\":false,\"error\":\"响应编码失败\"}".utf8)
-    }
-
-    // MARK: 缓存
-
-    private func cacheEngineStatus(_ status: [String: Any]) {
-        stateLock.lock()
-        engineStatus = status
-        stateLock.unlock()
-    }
-
-    private func cacheTraffic(_ traffic: [String: Any]) {
-        stateLock.lock()
-        latestTraffic = traffic
-        stateLock.unlock()
     }
 
     // MARK: setTunnelNetworkSettings 的 async 包装（不用系统 async 版，兼容性自控）
@@ -486,8 +1512,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 }
 
+private struct CommandError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
 enum TunnelError: LocalizedError {
     case missingConfig
+    case invalidMode(String)
+    case applyTimeout
     case tunnelFDUnavailable
     case duplicateFDFailed(errno: Int32)
     case adoptFDFailed
@@ -496,6 +1530,10 @@ enum TunnelError: LocalizedError {
         switch self {
         case .missingConfig:
             return "providerConfiguration 缺少 yaml 配置"
+        case .invalidMode(let mode):
+            return "providerConfiguration mode 不合法：\(mode)（只支持 rule/global/direct）"
+        case .applyTimeout:
+            return "config.apply 超时（90 秒），已取消并停止启动，避免空配置直连；请检查配置与网络后重试"
         case .tunnelFDUnavailable:
             return "拿不到 utun fd（packetFlow socket.fileDescriptor 不可用）"
         case .duplicateFDFailed(let code):

@@ -1,4 +1,4 @@
-# FlClash iOS Packet Tunnel 扩展（原型第一阶段）
+# FlClash iOS Packet Tunnel 扩展
 
 扩展 Bundle ID `com.lalve.livecontainer.tunnel`，主 App `com.lalve.livecontainer`。
 不依赖 App Group（真机验证签名后未生效）：配置与控制全部走 NetworkExtension
@@ -45,20 +45,31 @@ JSON-RPC 口径（`crates/proto/src/registry.rs` 方法表、`crates/message` �
   `{"method":"$/event","params":{"sub":N,"data":[…],"dropped":K?}}` 通知到达；
   客户端以 `$/credit {"sub":N,"n":K}` 补额度（初始额度在 params 里以
   `credit` 字段扁平传入，默认 4），以 `$/cancel {"id":原请求id}` 取消。
-  事件溢出时核心发 `{"sub":N,"resync":true}`，本原型只记日志、不自动重订。
+  事件溢出时核心发 `{"sub":N,"resync":true}`，宿主摘掉旧订阅、延迟 1 秒
+  自动重订拿新快照（连接表先清空）；drop_oldest 流的 `dropped` 只计数偶尔记日志。
+  RPC 超时自动发 `$/cancel`，避免 serial 方法（config.apply 等）继续占队；
+  在途请求上限 64、单批事件上限 512，保护扩展约 50MB 内存。
 - 字段名 wire 上一律 camelCase（如 Traffic 的 `totalUp/totalDown`）。
 
 ## 启动调用序列
 
-1. 读 `providerConfiguration` 的 `yaml` / `name`（`startTunnel` options 同键兜底）。
+1. 读 `providerConfiguration` 的 `yaml` / `name` / `mode`（rule|global|direct）/
+   `selectedProxies`（组名→节点名）/ `settings`（与 settings 命令同口径），
+   `startTunnel` options 同键兜底。
 2. 写扩展沙盒 `Application Support/concord-home/profile.yaml`
    （geo/规则集/provider 缓存也落此 home）。
-3. `concord_start`（options 全 0 = 核心 iOS profile：2 worker、内存上限
-   44 MiB、安全余量 6 MiB）→ `concord_open_callback` → `core.hello`
-   （协议版本 1）。
-4. `core.init {"home": …}` → `config.apply {"source":{"whole":{"path": …}}}`。
-5. 订阅 `log.watch` / `traffic.watch`（1s）/ `engine.state`，喂消息协议缓存；
-   订阅失败不拦启动。
+3. `concord_start`（显式传文档默认：2 worker、内存上限 44 MiB、安全余量
+   6 MiB）→ `concord_open_callback` → `core.hello`（协议版本 1）。
+4. `core.init {"home": …}` → 先订阅 `log.watch` / `traffic.watch`（1s）/
+   `engine.state` / `connection.watch`（apply 期日志不丢；订阅失败不拦启动，
+   tun 起后与 connections 命令时补订）→
+   `config.apply {"source":{"whole":{"path":…,"selection":selectedProxies}}}`。
+   apply 超时 90 秒：超时发 `$/cancel` 并 fail-closed 报错停止启动，
+   绝不落空配置直连；带 selection 失败时去掉 selection 重试一次再逐组
+   `proxy.select` 恢复，profile 本身有硬伤仍报错。
+5. apply 后、tun.start 前：`config.general` 探明核心字段 →
+   `config.patch` 热应用启动 `mode`/`settings`（失败记 warning 进 status，
+   不拦隧道；合并 patch 失败时模式单独重试）。
 6. `setTunnelNetworkSettings` 下发双栈默认路由 + DNS + MTU。
 7. 取 utun fd 并 `dup` → `concord_adopt_fd` 得 handle →
    `tun.start {"source":{"kind":"inherited","handle":H},"mtu":1280,
@@ -66,9 +77,14 @@ JSON-RPC 口径（`crates/proto/src/registry.rs` 方法表、`crates/message` �
    "dns":["172.19.0.2","fdfe:dcba:9876::2"]}`。
    `tun.start` 成功即引擎 running（核心内部连带 reconcile listeners），
    不需要再调 `engine.start`。
-8. 启动内存压力与物理网络变化监听。
+8. 启动内存压力（三档 0/2/3，warning/critical 另瘦身日志/连接缓存，
+   critical 再 `core.releaseMemory`）与物理网络变化监听
+   （NWPathMonitor 签名变化去抖 800ms → `network.update {interfaceChanged:true}`；
+   NWPath 拿不到物理 DNS，故不传 dnsServers，传空会清核心解析器配置；
+   断网期不通知，恢复后统一通知）。`sleep` 释放内存，`wake` 做 `network.reset`。
 
-停止：`tun.stop` → `engine.stop`（各 2s 超时，尽力而为）→ `concord_close`。
+停止：作废代际、取消全部流订阅、清缓存 → `tun.stop` → `engine.stop`
+（各 2s 超时，尽力而为）→ `concord_close`。
 核心没有停止 API，`concord_start` 进程内只启动一次；扩展进程被系统回收后
 自然归零，进程被复用时靠重新 init/apply/tun.start 刷新。
 
@@ -95,18 +111,35 @@ JSON-RPC 口径（`crates/proto/src/registry.rs` 方法表、`crates/message` �
 
 ## 主 App 消息协议（sendProviderMessage）
 
-请求 JSON：`{"cmd":"status"|"traffic"|"logs"|"proxies"|"select", …}`
-响应 JSON：`{"ok":true,"result":…}` 或 `{"ok":false,"error":"…"}`。
+请求 JSON 字段平铺，响应字段平铺顶层 `{"ok":true,…}`，
+错误 `{"ok":false,"error":"…"}`。命令名定死：
 
-| cmd | 额外请求字段 | result |
-|---|---|---|
-| `status` | — | `{running, coreStarted, name, mtu, startedAt?, uptimeSeconds?, engine?, traffic?}`，engine 为核心 EngineStatus 原样 |
-| `traffic` | — | 核心 Traffic 原样 `{up, down, totalUp, totalDown}`（字节/秒、累计字节）；尚无样本时全 0 |
-| `logs` | `limit?`（默认 200） | 最近日志行数组（核心 log.watch + 宿主事件，环形保留 500 行，带 ISO8601 时间戳） |
-| `proxies` | — | 核心 `proxy.groups` 原样 `{order, groups, nodes}` |
-| `select` | `group`, `name` | 核心 `proxy.select` 原样 `{changed, seq}`；`name` 为空串 = 清除选择（核心口径） |
+| cmd | 额外请求字段 | 响应（顶层平铺） | 核心 RPC |
+|---|---|---|---|
+| `status` | — | `{running, coreStarted, name, mtu, mode?, settings?, selectedProxies?, warnings?, startedAt?, uptimeSeconds?, engine?, traffic?, connections}` | 缓存 |
+| `traffic` | — | `{up, down, totalUp, totalDown}`（字节/秒、累计）；无样本全 0 | `traffic.watch` 缓存 |
+| `logs` | `limit?`（默认 200，上限 500） | `{logs:[String]}`（环形 500 行、单行截断 1024 字符） | `log.watch` 缓存 |
+| `proxies` | — | `proxy.groups` 原样 `{order, groups, nodes}` | `proxy.groups` |
+| `select` | `group`, `name` | `{changed, seq, group, name}`；`name` 空串 = 清除选择 | `proxy.select {group, proxy}` |
+| `mode` | `mode?`（rule\|global\|direct） | `{mode, seq?}`；无参查询核心真值 | `config.patch {mode}` / `config.general` |
+| `connections` | — | `{connections:[…], total, truncated, uploadTotal?, downloadTotal?}`（缓存上限 512，响应上限 256） | `connection.watch` 缓存（未订上时按需补订） |
+| `closeConnection` | `id`（字符串/数字原样透传） | `{closed:1, id}` | `connection.close {ids:[id]}` |
+| `closeAllConnections` | — | `{closedAll:true, closed:N}` | `connection.close {all:true}` |
+| `delay` | `name?` 单节点或 `group?` 整组，`url?`，`timeout?`（毫秒，默认 5000，钳制 100–30000），`expected?` | 单节点 `{name, value, results:[…]}`；整组 `{group, results:[{name, value, error?, url?}]}`；value 毫秒，-1 超时，-2 失败 | `delay.test {proxy,url?,timeout?,expected?}` 逐节点并发上限 4（整组先 `proxy.groups` 展开成员，默认 url 用组 testUrl） |
+| `settings` | 无参查询；或平铺/`settings:{…}` 给字段 | 查询 `{settings:{…}}`；应用 `{settings:{…}, seq?, confirmed}`（回读核心确认，读不到标 `confirmed:false`） | `config.patch` / `config.general` |
 
-`providerConfiguration` 键：`yaml`（String，完整配置）、`name`（String，配置名）。
+settings 可控字段：`ipv6`、`lan`/`allowLan`、`mode`、`logLevel`
+（silent/error/warning/info/debug）、`mixedPort`、`geoAutoUpdate`、
+`geoUpdateInterval`、`geoxUrl`；`sniff`/`sniffing` 与 `testUrl` 先探
+`config.general` 里核心实际字段（sniffing/sniffer.enable/sniff、
+options.testUrl/testUrl）再映射，探不到如实报错；未知字段仅当 general
+里有同名标量字段才透传；`externalController`/`secret`/`options`/内存上限
+等宿主自有项拒绝。任一不可控项整单回 error、不部分应用假装成功。
+布尔与数字严格区分（JSON 数字 1 不当 true）。
+
+`providerConfiguration` 键：`yaml`（String）、`name`（String）、
+`mode`（String?）、`selectedProxies`（[String:String]?）、
+`settings`（[String:Any]?，plist 类型）。
 
 ## 已知风险 / 未验点
 
@@ -120,15 +153,17 @@ JSON-RPC 口径（`crates/proto/src/registry.rs` 方法表、`crates/message` �
   （数百 KB 以上）可能撞系统限制或拖慢保存；后续若超限需改通道
   （如主 App 起本地回环服务、扩展拉取），第一阶段先直传实测。
 - **startTunnel 时限**：`config.apply` 若触发 provider/geo 首次下载，
-  可能超过系统给扩展的启动时限被杀；已给 apply 120s RPC 超时，
+  可能超过系统给扩展的启动时限被杀；已给 apply 90s RPC 超时并 fail-closed，
   但系统时限不由我们控制。缓解方向：主 App 预热缓存后再启隧道（无
   App Group 时缓存只能放扩展沙盒，靠上次运行留存）。
 - **内存**：44 MiB 核心上限 + Swift/NE 开销，逼近扩展约 50MB 上限；
   大规则集/geo 库需真机实测裁剪，内存压力回调是否够及时未验。
 - **MTU 1280** 未经真机测速，与 1500/9000 的吞吐差异待测。
-- **resync 不自动重订**：log/traffic 流溢出后缓存会停更（traffic 是
-  Latest 策略不易溢出，log 是 DropOldest 带 dropped 计数）；原型可接受，
-  正式版应重订。
+- **connection.watch 事件形状**：文档只给了 opened/closed/counters/ended
+  与 resync 策略，未给字段级 schema；连接缓存按多种形状容错解析
+  （快照数组/对象、type/kind/event、嵌套 connection），真机需核对实际形状，
+  对不上的增量会表现为连接表不更新（快照仍准）。`config.general`、
+  `proxy.groups` 的 groups/all 形状同理容错。
 - **进程复用**：stop 后系统未杀扩展进程时再次 start，走的是同一核心
   进程的 re-init/re-apply 路径，未真机验证；旧订阅靠 closeSession 清理。
 - **Tailscale/mesh**：核心 iOS 构建无此能力（动态加载外部库），配置含

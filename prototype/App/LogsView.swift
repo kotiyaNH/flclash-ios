@@ -1,24 +1,52 @@
 import SwiftUI
+import UIKit
 
+/// 日志（原版工具-日志）：级别筛选、搜索、自动刷新、复制、清空本地视图。
+/// 日志来自运行中的核心；未连接时明确提示。
 struct LogsView: View {
     @EnvironmentObject private var tunnel: TunnelManager
     @State private var errorText: String?
     @State private var isLoading = false
     @State private var autoRefresh = true
+    @State private var searchText = ""
+    @State private var levelFilter = "all"
+
+    private let levels: [(value: String, title: String)] = [
+        ("all", "全部"), ("error", "错误"), ("warning", "警告"),
+        ("info", "信息"), ("debug", "调试"),
+    ]
 
     var body: some View {
-        PageScaffold(title: "日志") {
+        VStack(spacing: 12) {
             HStack(spacing: 12) {
                 Toggle("自动刷新", isOn: $autoRefresh)
                     .fixedSize()
                 Spacer()
+                Menu {
+                    ForEach(levels, id: \.value) { level in
+                        Button {
+                            levelFilter = level.value
+                        } label: {
+                            if levelFilter == level.value {
+                                Label(level.title, systemImage: "checkmark")
+                            } else {
+                                Text(level.title)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(
+                        levels.first { $0.value == levelFilter }?.title ?? "全部",
+                        systemImage: "line.3.horizontal.decrease.circle"
+                    )
+                }
                 Button {
                     load()
                 } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+                    Image(systemName: "arrow.clockwise")
                 }
-                .buttonStyle(.bordered)
                 .disabled(!tunnel.isConnected || isLoading)
+                .accessibilityLabel("刷新日志")
             }
 
             if !tunnel.isConnected {
@@ -31,36 +59,31 @@ struct LogsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-            } else if tunnel.logs.isEmpty {
+            } else if filtered.isEmpty {
                 Card {
-                    Text(isLoading ? "正在读取日志…" : "核心还没有输出日志。")
+                    Text(isLoading ? "正在读取日志…" : "没有符合条件的日志。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Card {
-                    // 新日志在下，默认滚到底；行数已在 TunnelManager 截到最近 500 行。
+                Card(padding: 12) {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 4) {
-                                ForEach(Array(tunnel.logs.enumerated()), id: \.offset) { index, line in
-                                    Text(line)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .id(index)
+                                ForEach(filtered) { entry in
+                                    logLine(entry)
                                 }
                             }
                         }
-                        .frame(minHeight: 320, maxHeight: 520)
-                        .onChange(of: tunnel.logs.count) { _, count in
-                            if count > 0 {
-                                proxy.scrollTo(count - 1, anchor: .bottom)
+                        .frame(maxHeight: .infinity)
+                        .onChange(of: filtered.count) { _, _ in
+                            if let last = filtered.last {
+                                proxy.scrollTo(last.id, anchor: .bottom)
                             }
                         }
                         .onAppear {
-                            if !tunnel.logs.isEmpty {
-                                proxy.scrollTo(tunnel.logs.count - 1, anchor: .bottom)
+                            if let last = filtered.last {
+                                proxy.scrollTo(last.id, anchor: .bottom)
                             }
                         }
                     }
@@ -70,11 +93,36 @@ struct LogsView: View {
             if let errorText {
                 Text(errorText)
                     .font(.callout)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.error)
+            }
+        }
+        .padding(16)
+        .background(Theme.background)
+        .navigationTitle("日志")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "搜索日志")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button {
+                        UIPasteboard.general.string =
+                            filtered.map { $0.line }.joined(separator: "\n")
+                    } label: {
+                        Label("复制当前日志", systemImage: "doc.on.doc")
+                    }
+                    .disabled(filtered.isEmpty)
+                    Button(role: .destructive) {
+                        tunnel.clearLogsLocally()
+                    } label: {
+                        Label("清空本地视图", systemImage: "trash")
+                    }
+                    .disabled(tunnel.logs.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
             }
         }
         .task(id: autoRefresh) {
-            // 自动刷新只在本页可见且开关打开时跑，离开页面自动取消。
             guard autoRefresh else { return }
             while !Task.isCancelled {
                 if tunnel.isConnected {
@@ -87,6 +135,42 @@ struct LogsView: View {
             if connected {
                 load()
             }
+        }
+    }
+
+    private var filtered: [LogEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        return tunnel.logs.filter { entry in
+            if levelFilter != "all" {
+                let level = (entry.level ?? "").lowercased()
+                // 核心可能回 warn 而非 warning，做等价处理；
+                // 无级别的纯文本行只在「全部」下出现。
+                let matches = level == levelFilter
+                    || (levelFilter == "warning" && level == "warn")
+                if !matches { return false }
+            }
+            if !query.isEmpty,
+               !entry.line.localizedCaseInsensitiveContains(query) {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func logLine(_ entry: LogEntry) -> some View {
+        Text(entry.line)
+            .font(.system(.caption, design: .monospaced))
+            .foregroundStyle(levelColor(entry.level))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .id(entry.id)
+    }
+
+    private func levelColor(_ level: String?) -> Color {
+        switch (level ?? "").lowercased() {
+        case "error", "fatal": return Theme.error
+        case "warning", "warn": return Color(red: 0xB2 / 255, green: 0x6A / 255, blue: 0)
+        default: return Color.primary
         }
     }
 

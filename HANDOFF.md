@@ -1,5 +1,26 @@
 # HANDOFF
 
+## 2026-12-29 连夜完美复刻（自查与文档一路）
+
+- 原型构建 run 52360847920 自 02:43 CST 排队：连接器只读核对远端
+  `prototype/RESULT.md` 尚不存在、最新提交停在 02:43 重触发那笔
+  （`3b2b720`），即 runner 未拿到或未跑完、结果未回写；连接器无 Actions
+  只读工具，构建结论以 RESULT.md 出现为准。workflow 已定版不改，
+  push `prototype/**` 触发。
+- 新增 `docs/selfcheck.py` 本地静态自查（不联网不编译）：Swift 括号/字符串
+  配平、YAML/plist 合法、Bundle ID 一致、敏感信息 grep、App↔Tunnel
+  十一条命令契约对齐（status/traffic/logs/proxies/select/mode/connections/
+  closeConnection/closeAllConnections/delay/settings）、未定义引用粗查；
+  逐项输出过/不过/警告，推前先跑。快照时 App 侧新命令枚举已齐、
+  Tunnel 侧新分支未落地，自查如实报不过（另两路在写，交付前重跑）。
+- 新增 `docs/replica-checklist.md`：原版四页（首页/代理/配置/工具）功能与
+  视觉逐项对照 iOS 实现方式、当前状态与已知差距（Tailscale 不可用、
+  每应用代理需 MDM、开机自启→按需连接、无 App Group、扩展 50 MiB 上限、
+  同 Bundle ID 覆盖 LiveContainer 等），供交付报告引用。
+- 修正 `prototype/README.md` 扩展 entitlements 文件名笔误
+  （FlClashPrototypeTunnel → FlClashTunnel，与 project.yml/实际文件一致）。
+- 本笔只改本地文档与脚本，协调者攒批推送；未改 App/、Tunnel/ 源码。
+
 ## 2026-12-29 第一阶段隧道原型
 
 - 验证包真机通过：ESign 签独立 App，扩展子 ID 用同一描述文件被系统认、

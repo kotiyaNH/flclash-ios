@@ -87,8 +87,10 @@ enum ConcordError: LocalizedError {
     case sessionOpenFailed
     case sendFailed(method: String)
     case timeout(method: String)
-    case rpc(code: Int, message: String)
+    /// data 为 error.data 原样（kind/issues/fellBack 等），供调用方分支处理。
+    case rpc(code: Int, message: String, kind: String?, data: [String: Any]?)
     case badResponse(method: String)
+    case tooManyPending(method: String)
 
     var errorDescription: String? {
         switch self {
@@ -100,11 +102,34 @@ enum ConcordError: LocalizedError {
             return "向核心发送 \(method) 失败（会话已结束）"
         case .timeout(let method):
             return "核心调用 \(method) 超时"
-        case .rpc(_, let message):
-            return message
+        case .rpc(_, let message, let kind, let data):
+            var text = message
+            if let kind, !kind.isEmpty { text += "（\(kind)）" }
+            if let issues = data?["issues"] as? [Any], !issues.isEmpty {
+                text += "，共 \(issues.count) 处配置问题"
+            }
+            return text
         case .badResponse(let method):
             return "核心对 \(method) 的响应无法解析"
+        case .tooManyPending(let method):
+            return "核心在途请求过多，拒绝 \(method)（保护扩展内存）"
         }
+    }
+
+    /// RPC 错误的 kind（如 rejected/conflict），非 RPC 错误为 nil。
+    var rpcKind: String? {
+        if case .rpc(_, _, let kind, _) = self { return kind }
+        return nil
+    }
+
+    var rpcData: [String: Any]? {
+        if case .rpc(_, _, _, let data) = self { return data }
+        return nil
+    }
+
+    var isTimeout: Bool {
+        if case .timeout = self { return true }
+        return false
     }
 }
 
@@ -127,9 +152,18 @@ final class ConcordCore: @unchecked Sendable {
     private var pendingStreams: [UInt64: @Sendable ([Data]) -> Void] = [:]
     /// 已绑定的流 handler，键为核心分配的 sub。
     private var streamHandlers: [UInt64: @Sendable ([Data]) -> Void] = [:]
+    /// 流溢出 resync 时的回调（订阅已被核心结束），键为 sub。
+    private var streamResyncHandlers: [UInt64: @Sendable () -> Void] = [:]
+    /// 首响应回来前暂存的 resync 回调，键为请求 id。
+    private var pendingResyncHandlers: [UInt64: @Sendable () -> Void] = [:]
+    /// 在途请求上限：核心会话上限 200，宿主侧收紧到 64 保护扩展内存。
+    private let maxPending = 64
     /// 最近日志（核心 log.watch 事件 + 宿主自己记的行），环形保留。
     private var logLines: [String] = []
     private let logCapacity = 500
+    /// 单行日志上限（字符），防一条超长核心日志吃掉环形缓冲。
+    private let logLineCapacity = 1024
+    private var droppedLogBatches = 0
 
     private init() {}
 
@@ -200,7 +234,9 @@ final class ConcordCore: @unchecked Sendable {
         let waiting = pending
         pending.removeAll()
         pendingStreams.removeAll()
+        pendingResyncHandlers.removeAll()
         streamHandlers.removeAll()
+        streamResyncHandlers.removeAll()
         lock.unlock()
         if current != 0 {
             concord_close(current)
@@ -240,6 +276,7 @@ final class ConcordCore: @unchecked Sendable {
         method: String,
         params: [String: Any],
         timeout: TimeInterval = 30,
+        onResync: (@Sendable () -> Void)? = nil,
         onEvent: @escaping @Sendable ([Data]) -> Void
     ) async throws -> (requestID: UInt64, sub: UInt64, snapshot: Data?) {
         // 先占请求 id 并登记 handler，首响应在 deliver 里绑 sub，
@@ -247,6 +284,7 @@ final class ConcordCore: @unchecked Sendable {
         let requestID = reserveRequestID()
         lock.lock()
         pendingStreams[requestID] = onEvent
+        if let onResync { pendingResyncHandlers[requestID] = onResync }
         lock.unlock()
         do {
             let result = try await sendRequest(
@@ -263,6 +301,7 @@ final class ConcordCore: @unchecked Sendable {
         } catch {
             lock.lock()
             pendingStreams.removeValue(forKey: requestID)
+            pendingResyncHandlers.removeValue(forKey: requestID)
             lock.unlock()
             throw error
         }
@@ -302,6 +341,11 @@ final class ConcordCore: @unchecked Sendable {
 
         return try await withCheckedThrowingContinuation { continuation in
             lock.lock()
+            if pending.count >= maxPending {
+                lock.unlock()
+                continuation.resume(throwing: ConcordError.tooManyPending(method: method))
+                return
+            }
             pending[requestID] = continuation
             lock.unlock()
 
@@ -315,11 +359,15 @@ final class ConcordCore: @unchecked Sendable {
                 return
             }
             // 超时兜底：谁先从 pending 取走 continuation 谁 resume，不会重复。
+            // 同时发 $/cancel 让核心放弃该请求——serial 方法（config.apply 等）
+            // 若不取消会继续占队，后续 tun.start/config.patch 全部排在它后面。
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
                 guard let self, let waiting = self.takePending(requestID) else { return }
                 self.lock.lock()
                 self.pendingStreams.removeValue(forKey: requestID)
+                self.pendingResyncHandlers.removeValue(forKey: requestID)
                 self.lock.unlock()
+                self.sendNotification(method: "$/cancel", params: ["id": NSNumber(value: requestID)])
                 waiting.resume(throwing: ConcordError.timeout(method: method))
             }
         }
@@ -367,10 +415,15 @@ final class ConcordCore: @unchecked Sendable {
         if let error = object["error"] as? [String: Any] {
             lock.lock()
             pendingStreams.removeValue(forKey: requestID)
+            pendingResyncHandlers.removeValue(forKey: requestID)
             lock.unlock()
             let code = (error["code"] as? NSNumber)?.intValue ?? -32603
             let message = error["message"] as? String ?? "核心返回未知错误"
-            continuation.resume(throwing: ConcordError.rpc(code: code, message: message))
+            let data = error["data"] as? [String: Any]
+            continuation.resume(throwing: ConcordError.rpc(
+                code: code, message: message,
+                kind: data?["kind"] as? String, data: data
+            ))
             return
         }
         guard let result = object["result"] else {
@@ -383,6 +436,11 @@ final class ConcordCore: @unchecked Sendable {
            let resultObject = result as? [String: Any],
            let sub = (resultObject["sub"] as? NSNumber)?.uint64Value {
             streamHandlers[sub] = handler
+            if let onResync = pendingResyncHandlers.removeValue(forKey: requestID) {
+                streamResyncHandlers[sub] = onResync
+            }
+        } else {
+            pendingResyncHandlers.removeValue(forKey: requestID)
         }
         lock.unlock()
         let resultData = (try? JSONSerialization.data(withJSONObject: result, options: [.fragmentsAllowed])) ?? Data("{}".utf8)
@@ -391,13 +449,33 @@ final class ConcordCore: @unchecked Sendable {
 
     private func handleEvent(params: [String: Any]) {
         guard let sub = (params["sub"] as? NSNumber)?.uint64Value else { return }
-        // 补额度：每批回 1 个 credit，与初始 credit 叠加成滑动窗口。
-        sendNotification(method: "$/credit", params: ["sub": NSNumber(value: sub), "n": 1])
-        if params["resync"] as? Bool == true {
-            appendLog("核心流 sub=\(sub) 要求 resync（事件溢出），本原型不自动重订")
+        if (params["resync"] as? NSNumber)?.boolValue == true {
+            // resync 策略流溢出：核心已结束该订阅，不再补 credit，
+            // 摘掉 handler 并通知宿主重订拿新快照。
+            lock.lock()
+            streamHandlers.removeValue(forKey: sub)
+            let onResync = streamResyncHandlers.removeValue(forKey: sub)
+            lock.unlock()
+            appendLog("核心流 sub=\(sub) 事件溢出要求 resync，将重新订阅")
+            onResync?()
             return
         }
-        let events = (params["data"] as? [Any] ?? []).compactMap {
+        // 补额度：每批回 1 个 credit，与初始 credit 叠加成滑动窗口。
+        sendNotification(method: "$/credit", params: ["sub": NSNumber(value: sub), "n": 1])
+        if let dropped = (params["dropped"] as? NSNumber)?.intValue, dropped > 0 {
+            // drop_oldest 流丢条：只计数、偶尔记一行，防日志被丢弃提示刷满。
+            lock.lock()
+            droppedLogBatches += 1
+            let batches = droppedLogBatches
+            lock.unlock()
+            if batches == 1 || batches % 100 == 0 {
+                appendLog("核心流 sub=\(sub) 已丢弃旧事件（本批 \(dropped) 条）")
+            }
+        }
+        // 单批事件数设上限，防异常大批把扩展内存打满（credit/maxBatchBytes
+        // 本应先拦住，这里是第二道闸）。
+        let rawEvents = params["data"] as? [Any] ?? []
+        let events = rawEvents.prefix(512).compactMap {
             try? JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed])
         }
         lock.lock()
@@ -410,18 +488,30 @@ final class ConcordCore: @unchecked Sendable {
 
     func appendLog(_ line: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
+        let trimmed = line.count > logLineCapacity
+            ? String(line.prefix(logLineCapacity)) + "…（截断）"
+            : line
         lock.lock()
-        logLines.append("\(stamp) \(line)")
+        logLines.append("\(stamp) \(trimmed)")
         if logLines.count > logCapacity {
             logLines.removeFirst(logLines.count - logCapacity)
         }
         lock.unlock()
-        logger.info("\(line, privacy: .public)")
+        logger.info("\(trimmed, privacy: .public)")
     }
 
     func recentLogs(limit: Int = 200) -> [String] {
         lock.lock()
         defer { lock.unlock() }
-        return Array(logLines.suffix(max(0, limit)))
+        return Array(logLines.suffix(min(max(0, limit), logCapacity)))
+    }
+
+    /// 内存压力时主动瘦身日志缓冲，只留最近 keep 行。
+    func trimLogs(keep: Int) {
+        lock.lock()
+        if logLines.count > keep {
+            logLines.removeFirst(logLines.count - max(0, keep))
+        }
+        lock.unlock()
     }
 }

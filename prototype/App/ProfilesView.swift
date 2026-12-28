@@ -2,8 +2,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ProfilesView: View {
+    private static let allBusyID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var tunnel: TunnelManager
+    @EnvironmentObject private var settings: AppSettings
 
     @State private var showingImport = false
     @State private var errorText: String?
@@ -15,6 +17,28 @@ struct ProfilesView: View {
 
     var body: some View {
         PageScaffold(title: "配置") {
+            HStack(spacing: 16) {
+                if profiles.profiles.contains(where: { $0.sourceURL != nil }) {
+                    Button {
+                        refreshAll()
+                    } label: {
+                        if busyID == Self.allBusyID {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .disabled(busyID != nil)
+                    .accessibilityLabel("更新全部订阅")
+                }
+                Button {
+                    showingImport = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("导入配置")
+            }
+        } content: {
             if profiles.profiles.isEmpty {
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
@@ -43,7 +67,7 @@ struct ProfilesView: View {
             if let errorText {
                 Text(errorText)
                     .font(.callout)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Theme.error)
             }
         }
         .sheet(isPresented: $showingImport) {
@@ -99,7 +123,7 @@ struct ProfilesView: View {
                     if isSelected {
                         Text("当前")
                             .font(.caption.bold())
-                            .foregroundStyle(Theme.accent)
+                            .foregroundStyle(Theme.primary)
                     }
                     Spacer()
                     if busyID == profile.id {
@@ -109,6 +133,7 @@ struct ProfilesView: View {
                 Text(profile.sourceURL != nil ? "订阅配置" : "手动导入")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                subscriptionInfo(profile)
                 Text("更新于 \(profile.updatedAt.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -138,8 +163,8 @@ struct ProfilesView: View {
             }
         }
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(isSelected ? Theme.accent : Color.clear, lineWidth: 1.5)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(isSelected ? Theme.primary : Color.clear, lineWidth: 1.5)
         )
     }
 
@@ -157,7 +182,13 @@ struct ProfilesView: View {
         Task {
             do {
                 let yaml = try profiles.yaml(for: profile)
-                await tunnel.restart(profileName: profile.name, yaml: yaml)
+                await tunnel.restart(
+                    profileName: profile.name, yaml: yaml,
+                    mode: settings.mode,
+                    selectedProxies: settings.selectedProxies,
+                    settings: settings.coreSettingsPayload,
+                    onDemand: settings.onDemand
+                )
             } catch {
                 errorText = error.localizedDescription
             }
@@ -175,6 +206,44 @@ struct ProfilesView: View {
                 }
             } catch {
                 errorText = error.localizedDescription
+            }
+            busyID = nil
+        }
+    }
+
+    /// 订阅流量/到期（subscription-userinfo），没有就不显示，不编造。
+    @ViewBuilder
+    private func subscriptionInfo(_ profile: Profile) -> some View {
+        if let used = profile.usedBytes, let total = profile.totalBytes, total > 0 {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: min(Double(used) / Double(total), 1))
+                    .tint(Theme.primary)
+                Text("已用 \(Format.bytes(used)) / \(Format.bytes(total))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if let expire = profile.expireAt, expire > 0 {
+            let date = Date(timeIntervalSince1970: TimeInterval(expire))
+            Text(date < Date()
+                 ? "已于 \(date.formatted(date: .abbreviated, time: .omitted)) 到期"
+                 : "到期 \(date.formatted(date: .abbreviated, time: .omitted))")
+                .font(.caption)
+                .foregroundStyle(date < Date() ? Theme.error : Color.secondary)
+        }
+    }
+
+    private func refreshAll() {
+        errorText = nil
+        busyID = Self.allBusyID
+        Task {
+            let failures = await profiles.refreshAll()
+            if failures.isEmpty {
+                if tunnel.isConnected {
+                    errorText = "全部订阅已更新。隧道里跑的还是旧内容，重新开启后生效。"
+                }
+            } else {
+                errorText = "部分订阅更新失败：\n" + failures.joined(separator: "\n")
             }
             busyID = nil
         }
@@ -246,7 +315,7 @@ struct ImportView: View {
                     if let errorText {
                         Text(errorText)
                             .font(.callout)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Theme.error)
                     }
 
                     if mode != .file {
@@ -298,9 +367,11 @@ struct ImportView: View {
             do {
                 switch mode {
                 case .url:
-                    try await profiles.importFromURL(urlText, name: name)
+                    let profile = try await profiles.importFromURL(urlText, name: name)
+                    profiles.select(profile)
                 case .paste:
-                    try profiles.importFromText(pasteText, name: name)
+                    let profile = try profiles.importFromText(pasteText, name: name)
+                    profiles.select(profile)
                 case .file:
                     break
                 }
@@ -320,7 +391,8 @@ struct ImportView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
-                try profiles.importFromFile(url)
+                let profile = try profiles.importFromFile(url)
+                profiles.select(profile)
                 dismiss()
             } catch {
                 errorText = error.localizedDescription

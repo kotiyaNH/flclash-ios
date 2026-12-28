@@ -9,7 +9,7 @@ SwiftUI 主 App + Packet Tunnel 扩展，扩展内链接 Concord 核心
 - 主 App：`com.lalve.livecontainer`，源码 `App/`（SwiftUI），
   entitlements `App/FlClash.entitlements`
 - 扩展：`com.lalve.livecontainer.tunnel`，源码 `Tunnel/`，
-  entitlements `Tunnel/FlClashPrototypeTunnel.entitlements`，
+  entitlements `Tunnel/FlClashTunnel.entitlements`，
   主类 `PacketTunnelProvider`，embed 在主 App `PlugIns/` 下
 - 版本 0.1.0 (1)，最低 iOS 17.0，只出真机 arm64（无模拟器切片）
 - 工程由 XcodeGen 生成：`project.yml` 是唯一工程定义，

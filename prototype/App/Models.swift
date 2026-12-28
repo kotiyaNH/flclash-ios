@@ -1,21 +1,26 @@
 import Foundation
 
-// MARK: - 与隧道扩展的通信协议（sendProviderMessage，JSON）
+// MARK: - 与隧道扩展的命令契约（sendProviderMessage，JSON）
 //
-// 请求：{"cmd":"status"|"traffic"|"logs"|"proxies"|"select",
-//        "group":"<代理组名>","name":"<节点名>"}（group/name 仅 select 用）
-// 响应：JSON 对象，必含 "ok": true/false；ok=false 时含 "error" 或 "message"。
-//
-// 字段名约定（扩展侧按此实现，主 App 侧另做多键名容错，见下方解析）：
-//   status  -> {"ok":true,"running":true,"version":"...","mode":"rule"}
-//   traffic -> {"ok":true,"upRate":0,"downRate":0,"upTotal":0,"downTotal":0}
-//              速率单位 B/s，总量单位 B
-//   logs    -> {"ok":true,"logs":["...","..."]}
-//              或 [{"time":"...","level":"info","message":"..."}]
-//   proxies -> {"ok":true,"groups":[{"name":"...","type":"Selector",
-//              "now":"<当前节点>","all":[{"name":"...","type":"...","delay":123}]}]}
-//              all 也可以是纯字符串数组 ["节点A","节点B"]
-//   select  -> {"ok":true}
+// 请求：{"cmd": <命令名>, ...参数}
+//   status                 -> {running, version?, mode?, connectionCount?}
+//   traffic                -> {upRate, downRate, upTotal, downTotal}（B/s、B）
+//   logs                   -> {logs: [String] | [{time, level, message}]}
+//   proxies                -> {groups: [{name, type, now, all: [{name, type, delay}]}]}
+//   select  {group, name}  -> {}
+//   mode    {mode?}        -> {mode}；无参查询，带参设置 rule|global|direct
+//   connections            -> {connections: [{id, host, destinationPort, network,
+//                              type, chains, rule, upload, download, start}]}
+//   closeConnection {id}   -> {}
+//   closeAllConnections    -> {}
+//   delay   {group?, name?, url?, timeout?}
+//                          -> {results: {节点名: ms}}（-1 超时、-2 失败）
+//                              或 {name, delay} 单条
+//   settings {...}         -> {}；核心可控项热应用，失败回 {error}
+// 响应平铺顶层 JSON；错误 {"error": "..."}。旧版 {"ok": false} 一并兼容。
+// 隧道未运行时主 App 不发消息、明确报错，不假装生效；
+// 模式/节点/设置可离线预选，启动时经 providerConfiguration 带入
+// （configYAML / mode / selectedProxies / settings）。
 
 enum TunnelCommand: String {
     case status
@@ -23,6 +28,12 @@ enum TunnelCommand: String {
     case logs
     case proxies
     case select
+    case mode
+    case connections
+    case closeConnection
+    case closeAllConnections
+    case delay
+    case settings
 }
 
 enum TunnelError: LocalizedError {
@@ -31,11 +42,12 @@ enum TunnelError: LocalizedError {
     case badResponse
     case core(String)
     case noProfile
+    case configTooLarge(bytes: Int)
 
     var errorDescription: String? {
         switch self {
         case .notRunning:
-            return "隧道未在运行，无法与扩展通信"
+            return "隧道未在运行，先在首页开启后再操作"
         case .timeout:
             return "扩展没有响应（超时）"
         case .badResponse:
@@ -44,6 +56,34 @@ enum TunnelError: LocalizedError {
             return message
         case .noProfile:
             return "还没有选择配置"
+        case .configTooLarge(let bytes):
+            return "配置体积过大（\(Format.bytes(Int64(bytes)))），"
+                + "经 VPN 偏好设置传给扩展会失败，请精简规则后重试"
+        }
+    }
+}
+
+/// 出站模式，与核心 mode 一一对应。
+enum ProxyMode: String, CaseIterable, Identifiable {
+    case rule
+    case global
+    case direct
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .rule: return "规则"
+        case .global: return "全局"
+        case .direct: return "直连"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .rule: return "list.bullet.rectangle"
+        case .global: return "globe"
+        case .direct: return "arrow.right.circle"
         }
     }
 }
@@ -58,13 +98,27 @@ struct TrafficSnapshot: Equatable {
     static let zero = TrafficSnapshot()
 }
 
+/// 流量曲线采样点（每秒一个，保留最近 60 个）。
+struct TrafficSample: Identifiable, Equatable {
+    var id: Int
+    var upRate: Int64
+    var downRate: Int64
+}
+
 struct ProxyNode: Identifiable, Equatable {
     var name: String
     var type: String?
-    /// 延迟 ms；扩展未提供时为 nil，界面不显示，不编造。
+    /// 延迟 ms；nil 未测，-1 超时，-2 失败（与核心 delay.test 约定一致）。
     var delay: Int?
 
     var id: String { name }
+
+    var delayText: String? {
+        guard let delay else { return nil }
+        if delay == -1 { return "超时" }
+        if delay < 0 { return "失败" }
+        return "\(delay) ms"
+    }
 }
 
 struct ProxyGroup: Identifiable, Equatable {
@@ -86,21 +140,59 @@ struct CoreStatus: Equatable {
     var running: Bool
     var version: String?
     var mode: String?
+    var connectionCount: Int?
+}
+
+/// 一条活动连接（connections 命令）。
+struct ConnectionInfo: Identifiable, Equatable {
+    var id: String
+    var host: String
+    var destinationPort: String?
+    var network: String?
+    var type: String?
+    /// 代理链，如 ["节点A", "组名"]，界面显示首个。
+    var chains: [String]
+    var rule: String?
+    var upload: Int64
+    var download: Int64
+    var start: String?
+
+    var title: String {
+        if let destinationPort, !destinationPort.isEmpty {
+            return "\(host):\(destinationPort)"
+        }
+        return host
+    }
+}
+
+struct LogEntry: Identifiable, Equatable {
+    var id: Int
+    var time: String?
+    var level: String?
+    var message: String
+
+    var line: String {
+        [time, level.map { "[\($0)]" }, message]
+            .compactMap { $0 }
+            .joined(separator: " ")
+    }
 }
 
 // MARK: - 响应解析（容错多键名，扩展侧字段微调不至于全盘失效）
 
 enum ProviderResponse {
-    /// 解析响应并校验 ok；ok=false 抛 TunnelError.core(扩展给的原因)。
+    /// 解析响应；顶层带 error 或 ok=false 时抛 TunnelError.core。
     static func parse(_ data: Data?) throws -> [String: Any] {
         guard let data, !data.isEmpty,
               let object = try? JSONSerialization.jsonObject(with: data),
               let dict = object as? [String: Any] else {
             throw TunnelError.badResponse
         }
+        if let reason = dict["error"] as? String, !reason.isEmpty {
+            throw TunnelError.core(reason)
+        }
         if let ok = dict["ok"] as? Bool, !ok {
-            let reason = (dict["error"] as? String)
-                ?? (dict["message"] as? String)
+            let reason = (dict["message"] as? String)
                 ?? "扩展返回失败，但没说明原因"
             throw TunnelError.core(reason)
         }
@@ -120,24 +212,34 @@ enum ProviderResponse {
         CoreStatus(
             running: (dict["running"] as? Bool) ?? true,
             version: dict["version"] as? String,
-            mode: dict["mode"] as? String
+            mode: dict["mode"] as? String,
+            connectionCount: (dict["connectionCount"] as? NSNumber)?.intValue
+                ?? (dict["connections"] as? NSNumber)?.intValue
         )
     }
 
-    static func logs(from dict: [String: Any]) -> [String] {
+    static func mode(from dict: [String: Any]) -> ProxyMode? {
+        guard let raw = dict["mode"] as? String else { return nil }
+        return ProxyMode(rawValue: raw.lowercased())
+    }
+
+    static func logs(from dict: [String: Any]) -> [LogEntry] {
         let raw = (dict["logs"] as? [Any]) ?? (dict["lines"] as? [Any]) ?? []
-        return raw.map { item in
-            if let line = item as? String { return line }
-            if let entry = item as? [String: Any] {
-                let time = entry["time"] as? String
-                let level = entry["level"] as? String
-                let message = (entry["message"] as? String)
-                    ?? (entry["msg"] as? String) ?? ""
-                return [time, level.map { "[\($0)]" }, message]
-                    .compactMap { $0 }
-                    .joined(separator: " ")
+        return raw.enumerated().map { index, item in
+            if let line = item as? String {
+                return LogEntry(id: index, time: nil, level: nil, message: line)
             }
-            return String(describing: item)
+            if let entry = item as? [String: Any] {
+                return LogEntry(
+                    id: index,
+                    time: entry["time"] as? String,
+                    level: entry["level"] as? String,
+                    message: (entry["message"] as? String)
+                        ?? (entry["msg"] as? String) ?? ""
+                )
+            }
+            return LogEntry(id: index, time: nil, level: nil,
+                            message: String(describing: item))
         }
     }
 
@@ -154,7 +256,7 @@ enum ProviderResponse {
                 ?? []
             let nodes: [ProxyNode] = rawNodes.compactMap { node in
                 if let nodeName = node as? String {
-                    return ProxyNode(name: nodeName)
+                    return ProxyNode(name: nodeName, type: nil, delay: nil)
                 }
                 guard let nodeDict = node as? [String: Any],
                       let nodeName = nodeDict["name"] as? String else { return nil }
@@ -162,6 +264,7 @@ enum ProviderResponse {
                     name: nodeName,
                     type: nodeDict["type"] as? String,
                     delay: (nodeDict["delay"] as? NSNumber)?.intValue
+                        ?? (nodeDict["value"] as? NSNumber)?.intValue
                 )
             }
             return ProxyGroup(
@@ -173,6 +276,68 @@ enum ProviderResponse {
                 nodes: nodes
             )
         }
+    }
+
+    static func connections(from dict: [String: Any]) -> [ConnectionInfo] {
+        let raw = (dict["connections"] as? [Any]) ?? []
+        return raw.enumerated().compactMap { index, item in
+            guard let conn = item as? [String: Any] else { return nil }
+            let metadata = conn["metadata"] as? [String: Any] ?? [:]
+            func str(_ keys: [String]) -> String? {
+                for key in keys {
+                    if let value = conn[key] as? String, !value.isEmpty { return value }
+                    if let value = metadata[key] as? String, !value.isEmpty { return value }
+                    if let value = conn[key] as? NSNumber { return value.stringValue }
+                    if let value = metadata[key] as? NSNumber { return value.stringValue }
+                }
+                return nil
+            }
+            let host = str(["host", "destinationIP", "dst", "destination"]) ?? "未知目标"
+            let chains = (conn["chains"] as? [Any])?.compactMap { $0 as? String } ?? []
+            return ConnectionInfo(
+                id: str(["id"]) ?? "conn-\(index)",
+                host: host,
+                destinationPort: str(["destinationPort", "dstPort", "port"]),
+                network: str(["network"]),
+                type: str(["type"]),
+                chains: chains,
+                rule: str(["rule"]),
+                upload: int64(conn, ["upload", "up"]),
+                download: int64(conn, ["download", "down"]),
+                start: str(["start", "startTime"])
+            )
+        }
+    }
+
+    /// delay 响应 -> [节点名: ms]。兼容 results 字典 / delays 数组 / 单条。
+    static func delays(from dict: [String: Any]) -> [String: Int] {
+        var result: [String: Int] = [:]
+        if let results = dict["results"] as? [String: Any] {
+            for (name, value) in results {
+                if let number = value as? NSNumber {
+                    result[name] = number.intValue
+                } else if let entry = value as? [String: Any],
+                          let number = (entry["delay"] as? NSNumber)
+                            ?? (entry["value"] as? NSNumber) {
+                    result[name] = number.intValue
+                }
+            }
+        }
+        if let list = (dict["delays"] as? [Any]) ?? (dict["results"] as? [Any]) {
+            for item in list {
+                guard let entry = item as? [String: Any],
+                      let name = entry["name"] as? String,
+                      let number = (entry["delay"] as? NSNumber)
+                        ?? (entry["value"] as? NSNumber) else { continue }
+                result[name] = number.intValue
+            }
+        }
+        if result.isEmpty,
+           let name = dict["name"] as? String,
+           let number = (dict["delay"] as? NSNumber) ?? (dict["value"] as? NSNumber) {
+            result[name] = number.intValue
+        }
+        return result
     }
 
     private static func int64(_ dict: [String: Any], _ keys: [String]) -> Int64 {
