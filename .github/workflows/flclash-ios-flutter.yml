@@ -83,6 +83,7 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
           git clone --recursive https://github.com/concord-net/FlClash.git "$SRC" 2>&1 | tee "$LOGS/02-clone.log"
           cd "$SRC"
           {
