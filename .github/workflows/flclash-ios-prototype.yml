@@ -1,0 +1,409 @@
+name: flclash-ios-prototype
+# FlClash iOS 第一阶段原型：Concord 核心静态库 + geo 种子 + SwiftUI 主 App
+# + Packet Tunnel 扩展，未签名 IPA。
+# 本文件暂存仓内，补入 .github/workflows/flclash-ios-prototype.yml 后生效
+# （GitHub 连接器无 workflows 权限，须浏览器补）。
+# 结果回写 prototype/RESULT.md（带 [skip ci]，push 前 rebase）。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "prototype/**"
+      - ".github/workflows/flclash-ios-prototype.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flclash-ios-prototype
+  cancel-in-progress: false
+
+env:
+  CONCORD_REPO: https://github.com/concord-net/concord
+  # 与 core-test 已验证通过的 commit 一致，升级核心时改这里并重跑全链
+  CONCORD_COMMIT: 7305c410cbba7d09e75aef7f9e74c8cf85f375c3
+  # 核心按 core-test 已验证的 15.0 编；主 App/扩展最低 iOS 17（project.yml），
+  # 低版本静态库链进高版本 App 无警告，反之才会。
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+  CARGO_TERM_COLOR: never
+  # geo 数据源：Concord 默认 geox-url 即 MetaCubeX/meta-rules-dat releases。
+  # GEOIP 只读 mmdb（Country.mmdb 或 geoip.metadb），不读 GeoIP.dat
+  # （geodata-mode / geox-url.geoip 被 Concord 忽略，见上游 compatibility.md）；
+  # GEOSITE 读 GeoSite.dat；IP-ASN 读 ASN.mmdb（可选，见 INCLUDE_ASN）。
+  # latest 是滚动 tag、每日重建，不可复现到字节级：把 GEO_TAG 钉成具体
+  # release tag 即可复现；无论钉不钉，每轮都在 RESULT.md 记录 sha256 与体积。
+  GEO_TAG: latest
+  GEO_BASE: https://github.com/MetaCubeX/meta-rules-dat/releases/download
+  # ASN.mmdb 只服务 IP-ASN 规则，缺失时 Concord 后台自下载、规则暂不命中，
+  # 不阻塞启动。原型默认不打包（省体积与扩展内存），需要时改 true。
+  INCLUDE_ASN: "false"
+
+jobs:
+  build:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: macos-26
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境记录
+        run: |
+          mkdir -p /tmp/proto prototype/build/concord
+          { sw_vers; xcodebuild -version; uname -m; cmake --version | head -1; } \
+            | tee /tmp/proto/env.txt
+
+      # ---- Concord 核心（做法与 core-test/flclash-ios-core.yml.txt 已验证链一致）----
+      - name: 克隆 concord（钉 commit）
+        id: clone
+        continue-on-error: true
+        run: |
+          git clone --filter=blob:none "$CONCORD_REPO" /tmp/concord
+          git -C /tmp/concord checkout "$CONCORD_COMMIT"
+          git -C /tmp/concord log -1 --format='%H %cs %s' | tee /tmp/proto/concord-commit.txt
+
+      - name: 装 Rust 工具链与 iOS target
+        id: toolchain
+        if: steps.clone.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd /tmp/concord
+          TC=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          echo "toolchain=$TC" | tee /tmp/proto/toolchain.txt
+          rustup toolchain install "$TC" --profile minimal 2>&1 | tail -5
+          rustup target add --toolchain "$TC" aarch64-apple-ios 2>&1 | tail -5
+          rustup run "$TC" rustc --version | tee -a /tmp/proto/toolchain.txt
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: concord-cargo-${{ env.CONCORD_COMMIT }}
+
+      - name: 构建 concord-ios 静态库（aarch64-apple-ios release）
+        id: core
+        if: steps.toolchain.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd /tmp/concord
+          time cargo build --release --target aarch64-apple-ios -p concord-ios \
+            2>&1 | tee /tmp/proto/core.log | tail -30
+          SRC=/tmp/concord/target/aarch64-apple-ios/release/libconcord_ios.a
+          test -f "$SRC"
+          cp "$SRC" "$GITHUB_WORKSPACE/prototype/build/concord/libconcord_ios.a"
+          {
+            echo "libconcord_ios.a bytes=$(stat -f%z "$SRC")"
+            lipo -info "$SRC" || true
+            echo "-- concord_* 导出符号 --"
+            nm -gU "$SRC" 2>/dev/null | grep -i ' T _concord_' | sort -u || echo "(nm 无输出)"
+          } | tee /tmp/proto/core-artifact.txt
+          # 链接前先验入口符号，缺了不用等 xcodebuild 才发现
+          # 先落文件再 grep：pipefail 下 grep -q 提前退出会让 nm 吃 SIGPIPE 误报失败
+          nm -gU "$SRC" > /tmp/proto/core-symbols.txt
+          grep -q ' T _concord_start$' /tmp/proto/core-symbols.txt
+
+      # ---- geo 种子数据（下到扩展资源，首启由扩展拷进核心 home 目录）----
+      - name: 准备 geo 数据（Country.mmdb + GeoSite.dat）
+        id: geo
+        continue-on-error: true
+        run: |
+          set -eu
+          GEO_DIR="$GITHUB_WORKSPACE/prototype/Tunnel/Geo"
+          mkdir -p "$GEO_DIR"
+          # 上游资产名小写，Concord home 目录内期望名大小写敏感，下载后改名：
+          #   country.mmdb -> Country.mmdb（GEOIP）
+          #   geosite.dat  -> GeoSite.dat（GEOSITE）
+          #   GeoLite2-ASN.mmdb -> ASN.mmdb（IP-ASN，可选）
+          fetch() {
+            url="$1"; dest="$2"; min="$3"
+            curl -fL --retry 3 --retry-delay 5 -o "$dest.tmp" "$url"
+            size=$(stat -f%z "$dest.tmp")
+            if [ "$size" -lt "$min" ]; then
+              echo "❌ $dest 体积异常：$size 字节（下限 $min），疑似下到错误页"; exit 1
+            fi
+            if head -c 15 "$dest.tmp" | grep -qi '<!doctype\|<html'; then
+              echo "❌ $dest 内容是 HTML 不是数据文件"; exit 1
+            fi
+            # 上游若提供 .sha256sum 就验；没有则只记录本轮哈希（见 RESULT.md）
+            if curl -fsL --retry 2 -o "$dest.sha256sum" "$url.sha256sum" 2>/dev/null; then
+              want=$(awk '{print $1}' "$dest.sha256sum" | head -1)
+              got=$(shasum -a 256 "$dest.tmp" | awk '{print $1}')
+              if [ "$want" != "$got" ]; then
+                echo "❌ $dest sha256 不符：期望 $want 实际 $got"; exit 1
+              fi
+              echo "✅ $dest sha256 校验通过"
+            else
+              echo "ℹ️ $url 无 .sha256sum，跳过上游校验，仅记录哈希"
+            fi
+            mv "$dest.tmp" "$dest"
+          }
+          fetch "$GEO_BASE/$GEO_TAG/country.mmdb" "$GEO_DIR/Country.mmdb" 1000000
+          fetch "$GEO_BASE/$GEO_TAG/geosite.dat"  "$GEO_DIR/GeoSite.dat"  1000000
+          if [ "$INCLUDE_ASN" = "true" ]; then
+            fetch "$GEO_BASE/$GEO_TAG/GeoLite2-ASN.mmdb" "$GEO_DIR/ASN.mmdb" 1000000
+          fi
+          {
+            echo "geo tag=$GEO_TAG base=$GEO_BASE include_asn=$INCLUDE_ASN"
+            ls -lh "$GEO_DIR"
+            (cd "$GEO_DIR" && shasum -a 256 -- * | grep -v '\.sha256sum$' || true)
+          } | tee /tmp/proto/geo.txt
+          # .sha256sum 是校验副产物，不进包
+          rm -f "$GEO_DIR"/*.sha256sum
+
+      # ---- 工程生成与构建 ----
+      - name: 源码与 entitlements 预检
+        id: preflight
+        continue-on-error: true
+        run: |
+          set -u
+          # 命名自动对齐（并行子任务可能用了不同文件名，构建不该死在命名上）：
+          # 规范路径不存在但目录内恰有一份 *.entitlements 时，
+          # 改 CI 工作区里的 project.yml 指向实际文件（不回写仓内 project.yml，
+          # 对齐结果记进 RESULT，仓内改名由人随后同步）。
+          align_entitlements() {
+            dir="$1"; canonical="$2"
+            if [ ! -f "prototype/$canonical" ]; then
+              found=$(find "prototype/$dir" -maxdepth 1 -name '*.entitlements' | sort)
+              count=$(printf '%s\n' "$found" | grep -c . || true)
+              if [ "$count" = 1 ]; then
+                actual="$dir/$(basename "$found")"
+                sed -i '' "s|$canonical|$actual|g" prototype/project.yml
+                echo "ℹ️ entitlements 对齐：$canonical -> $actual" | tee -a /tmp/proto/align.txt
+              fi
+            fi
+          }
+          align_entitlements App App/FlClash.entitlements
+          align_entitlements Tunnel Tunnel/FlClashTunnel.entitlements
+          # 扩展主类对齐：实际类名不是 PacketTunnelProvider 时改 NSExtensionPrincipalClass
+          CLS=$(grep -rhoE 'class [A-Za-z_][A-Za-z0-9_]*[[:space:]]*:[[:space:]]*NEPacketTunnelProvider' \
+            prototype/Tunnel --include='*.swift' 2>/dev/null | head -1 \
+            | sed -E 's/class ([A-Za-z0-9_]+).*/\1/')
+          if [ -n "$CLS" ] && [ "$CLS" != "PacketTunnelProvider" ]; then
+            sed -i '' "s|PacketTunnelProvider|$CLS|g" prototype/project.yml
+            echo "ℹ️ 扩展主类对齐：PacketTunnelProvider -> $CLS" | tee -a /tmp/proto/align.txt
+          fi
+          ok=1
+          for f in \
+            prototype/build/concord/libconcord_ios.a \
+            prototype/Tunnel/Geo/Country.mmdb \
+            prototype/Tunnel/Geo/GeoSite.dat; do
+            if [ -f "$f" ]; then echo "✅ $f"; else echo "❌ 缺失 $f"; ok=0; fi
+          done
+          for d in App Tunnel; do
+            n=$(find "prototype/$d" -maxdepth 1 -name '*.entitlements' | wc -l | tr -d ' ')
+            if [ "$n" -ge 1 ]; then echo "✅ prototype/$d 有 entitlements（$n 份）";
+            else echo "❌ prototype/$d 无 entitlements"; ok=0; fi
+          done
+          echo "-- project.yml 当前 entitlements / 主类指向 --"
+          grep -E 'CODE_SIGN_ENTITLEMENTS|NSExtensionPrincipalClass' prototype/project.yml
+          echo "-- App/ 与 Tunnel/ 现有文件（排查命名不一致用）--"
+          find prototype/App prototype/Tunnel -type f | sort
+          [ "$ok" = 1 ]
+
+      - name: XcodeGen 生成工程
+        id: xcodegen
+        if: steps.preflight.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          brew install xcodegen 2>&1 | tail -3
+          cd prototype
+          xcodegen generate 2>&1 | tee /tmp/proto/xcodegen.log
+          test -d FlClashPrototype.xcodeproj
+
+      - name: xcodebuild 未签名构建
+        id: xcodebuild
+        if: steps.xcodegen.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd prototype
+          # 桥接头自动探测：Tunnel/ 下有 *Bridging-Header.h 就接上，
+          # 没有则假定源码用 @_silgen_name 等方式声明 C 符号。
+          BRIDGE=$(find Tunnel -maxdepth 1 -name '*Bridging-Header.h' | head -1)
+          EXTRA=""
+          if [ -n "$BRIDGE" ]; then
+            EXTRA="SWIFT_OBJC_BRIDGING_HEADER=$BRIDGE"
+            echo "使用桥接头：$BRIDGE" | tee /tmp/proto/bridge.txt
+          else
+            echo "无桥接头（假定 @_silgen_name 声明）" | tee /tmp/proto/bridge.txt
+          fi
+          xcodebuild -project FlClashPrototype.xcodeproj -scheme FlClashPrototype \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build/derived \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            $EXTRA \
+            build 2>&1 | tee /tmp/proto/xcodebuild.log | tail -40
+
+      - name: 打包 FlClashPrototype-unsigned.ipa
+        id: package
+        if: steps.xcodebuild.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -eu
+          cd prototype
+          APP="build/derived/Build/Products/Release-iphoneos/FlClashPrototype.app"
+          test -d "$APP"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qr "$GITHUB_WORKSPACE/FlClashPrototype-unsigned.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/FlClashPrototype-unsigned.ipa"
+
+      # ---- 验包 ----
+      - name: 验包（appex / Bundle ID / concord_start / geo / 体积）
+        id: verify
+        if: steps.package.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -u
+          cd prototype
+          IPA="$GITHUB_WORKSPACE/FlClashPrototype-unsigned.ipa"
+          APP="Payload/FlClashPrototype.app"
+          APPEX="$APP/PlugIns/FlClashPrototypeTunnel.appex"
+          STATUS=success
+          {
+            echo "IPA bytes=$(stat -f%z "$IPA")"
+            echo "app 磁盘占用：$(du -sh "$APP" | cut -f1)"
+            echo "appex 磁盘占用：$(du -sh "$APPEX" 2>/dev/null | cut -f1)"
+            echo "主 App 二进制 bytes=$(stat -f%z "$APP/FlClashPrototype" 2>/dev/null || echo 缺失)"
+            echo "扩展二进制 bytes=$(stat -f%z "$APPEX/FlClashPrototypeTunnel" 2>/dev/null || echo 缺失)"
+            echo ""
+            if [ -d "$APPEX" ]; then echo "✅ appex 在包内：$APPEX"; else echo "❌ appex 不在包内"; STATUS=failure; fi
+            APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2>/dev/null || echo 读取失败)
+            EXT_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APPEX/Info.plist" 2>/dev/null || echo 读取失败)
+            EXT_POINT=$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$APPEX/Info.plist" 2>/dev/null || echo 读取失败)
+            EXT_CLASS=$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPrincipalClass' "$APPEX/Info.plist" 2>/dev/null || echo 读取失败)
+            APP_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" 2>/dev/null || echo 读取失败)
+            APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" 2>/dev/null || echo 读取失败)
+            echo "主 App Bundle ID：$APP_ID（期望 com.lalve.livecontainer）"
+            echo "扩展 Bundle ID：$EXT_ID（期望 com.lalve.livecontainer.tunnel）"
+            echo "NSExtensionPointIdentifier：$EXT_POINT"
+            echo "NSExtensionPrincipalClass：$EXT_CLASS"
+            echo "版本：$APP_VER ($APP_BUILD)（期望 0.1.0 (1)）"
+            [ "$APP_ID" = "com.lalve.livecontainer" ] || STATUS=failure
+            [ "$EXT_ID" = "com.lalve.livecontainer.tunnel" ] || STATUS=failure
+            [ "$EXT_POINT" = "com.apple.networkextension.packet-tunnel" ] || STATUS=failure
+            [ "$APP_VER" = "0.1.0" ] && [ "$APP_BUILD" = "1" ] || STATUS=failure
+            echo ""
+            # 原型保留符号表（project.yml STRIP_INSTALLED_PRODUCT=NO），nm 应能查到
+            if nm -gU "$APPEX/FlClashPrototypeTunnel" 2>/dev/null | grep -q ' T _concord_start$'; then
+              echo "✅ nm 查到 _concord_start（扩展二进制）"
+            else
+              echo "❌ nm 未查到 _concord_start（扩展二进制）——核心没链进去或被 strip"
+              STATUS=failure
+            fi
+            echo "-- 扩展二进制 concord_* 符号 --"
+            nm -gU "$APPEX/FlClashPrototypeTunnel" 2>/dev/null | grep -i ' T _concord_' | sort -u || echo "(无)"
+            echo "-- 扩展二进制架构 --"
+            lipo -info "$APPEX/FlClashPrototypeTunnel" || true
+            echo ""
+            for g in Country.mmdb GeoSite.dat; do
+              if [ -f "$APPEX/$g" ]; then
+                echo "✅ geo 在 appex 根：$g bytes=$(stat -f%z "$APPEX/$g")"
+              else
+                echo "❌ geo 不在 appex 根：$g（查 project.yml 资源声明与生成时机）"
+                STATUS=failure
+              fi
+            done
+            echo ""
+            echo "-- IPA 内容清单（unzip -l）--"
+            unzip -l "$IPA"
+          } > /tmp/proto/verify.txt
+          # 不能用 { } | tee：管道进子 shell，STATUS 的失败赋值传不出来
+          cat /tmp/proto/verify.txt
+          [ "$STATUS" = success ]
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClashPrototype-unsigned-ipa
+          if-no-files-found: warn
+          path: |
+            FlClashPrototype-unsigned.ipa
+            prototype/App/*.entitlements
+            prototype/Tunnel/*.entitlements
+            prototype/README.md
+
+      # ---- 结果回写（成败都写，失败也要能定位到哪一步）----
+      - name: 生成 RESULT.md 并提交回分支
+        if: always()
+        env:
+          OUT_CLONE: ${{ steps.clone.outcome }}
+          OUT_TC: ${{ steps.toolchain.outcome }}
+          OUT_CORE: ${{ steps.core.outcome }}
+          OUT_GEO: ${{ steps.geo.outcome }}
+          OUT_PRE: ${{ steps.preflight.outcome }}
+          OUT_GEN: ${{ steps.xcodegen.outcome }}
+          OUT_BUILD: ${{ steps.xcodebuild.outcome }}
+          OUT_PKG: ${{ steps.package.outcome }}
+          OUT_VERIFY: ${{ steps.verify.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p prototype
+          {
+            echo "# FlClash iOS 原型构建结果"
+            echo
+            if [ "$OUT_VERIFY" = "success" ]; then
+              echo "- 结论：✅ 成功，FlClashPrototype-unsigned.ipa 已产出（artifact: FlClashPrototype-unsigned-ipa）"
+            else
+              echo "- 结论：❌ 未通过，见下方各步结果与日志尾部"
+            fi
+            echo "- run: $RUN_URL"
+            echo "- 触发提交: ${{ github.sha }}"
+            echo "- runner: macos-26（GitHub 免费通道）"
+            echo "- 时间（UTC）: $(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo "- concord commit: $(cat /tmp/proto/concord-commit.txt 2>/dev/null || echo 未克隆)"
+            echo
+            echo "## 各步结果（skipped=前置失败未跑）"
+            echo "- 克隆 concord: $OUT_CLONE"
+            echo "- Rust 工具链: $OUT_TC"
+            echo "- 核心静态库 concord-ios: $OUT_CORE"
+            echo "- geo 数据: $OUT_GEO"
+            echo "- 源码/entitlements 预检: $OUT_PRE"
+            echo "- XcodeGen: $OUT_GEN"
+            echo "- xcodebuild 未签名: $OUT_BUILD"
+            echo "- 打包 IPA: $OUT_PKG"
+            echo "- 验包: $OUT_VERIFY"
+            echo
+            echo "## 环境"; echo '```'
+            cat /tmp/proto/env.txt /tmp/proto/toolchain.txt /tmp/proto/bridge.txt /tmp/proto/align.txt 2>/dev/null
+            echo '```'
+            echo "## 核心静态库"; echo '```'; cat /tmp/proto/core-artifact.txt 2>/dev/null || echo "(无)"; echo '```'
+            echo "## geo 数据"; echo '```'; cat /tmp/proto/geo.txt 2>/dev/null || echo "(无)"; echo '```'
+            echo "## 验包与体积"; echo '```'; cat /tmp/proto/verify.txt 2>/dev/null || echo "(未验包)"; echo '```'
+            for p in core xcodegen xcodebuild; do
+              if [ -f /tmp/proto/$p.log ]; then
+                echo "## $p 日志尾部（最后 80 行）"; echo '```'
+                tail -80 /tmp/proto/$p.log; echo '```'
+                echo "## $p error 行摘录"; echo '```'
+                grep -E '^error|error\[|error:|FAILED|fatal error|Undefined symbols' /tmp/proto/$p.log | head -40 || true
+                echo '```'
+              fi
+            done
+            echo "注：未签名构建 entitlements 不嵌入包内，签名时按描述文件与"
+            echo "App/Tunnel 两份 .entitlements 规格应用，两份文件随 artifact 上传。"
+          } > prototype/RESULT.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add prototype/RESULT.md
+          if git diff --cached --quiet; then
+            echo "RESULT.md 无变化，不提交"
+          else
+            git commit -m "prototype: 构建结果回写 RESULT.md [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+          fi
+
+      - name: 以验包结果定 job 成败
+        if: always()
+        run: |
+          if [ "${{ steps.verify.outcome }}" = "success" ]; then
+            echo "✅ 原型构建+验包全过"
+          else
+            echo "❌ 原型未通过，见 prototype/RESULT.md"; exit 1
+          fi
