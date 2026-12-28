@@ -1,5 +1,21 @@
 # HANDOFF
 
+## 2026-12-29 第零阶段三路构建结果
+
+- probe 验证包：run 52349444699 成功，FlClashProbe-unsigned.ipa 50000 字节，
+  appex 在包内、双 Bundle ID 与 NSExtensionPointIdentifier 本地验包全对。
+  前两次 run（52343034078、52346208677）排队满 15 分钟被系统取消、无 runner
+  分配，失败记录待删。⚠️ 与 LiveContainer 同 Bundle ID，交付 kotiya 前必须
+  警告先备份容器数据、不要直接装。
+- core 核心：run 52343108257 成功，concord-ios（bins/ios，含 script/QuickJS）
+  一次编过 aarch64-apple-ios，libconcord_ios.a 116492088 字节（静态库未 strip），
+  导出 concord_start/concord_adopt_fd 等符号；Tailscale 库未为 iOS 构建，该功能不可用。
+- flutter 空壳：run 52343207252 结论 success 但各步全 failure——clone --recursive
+  卡在子模块 SSH URL（prism_ui 的 git@github.com: 在 CI 无密钥），pub get 起全灭，
+  空壳未验。修法：workflow clone 步前加
+  `git config --global url."https://github.com/".insteadOf "git@github.com:"`
+  （workflow 文件连接器改不了，待浏览器改后重触发）。
+
 ## 2026-12-29 迁移公开仓 main 布局
 
 - 私有仓 simrig 三条临时分支的三路验证迁到本公开仓 main 单分支：
