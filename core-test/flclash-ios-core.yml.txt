@@ -1,0 +1,150 @@
+name: flclash-ios-core
+# FlClash iOS 移植第零阶段第 2 路：Concord 核心 aarch64-apple-ios 编译实测。
+# 结果写回 core-test/RESULT.md。
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/flclash-ios-core.yml", "core-test/flclash-ios-core.yml.txt"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flclash-ios-core
+  cancel-in-progress: false
+
+env:
+  CONCORD_REPO: https://github.com/concord-net/concord
+  CONCORD_COMMIT: 7305c410cbba7d09e75aef7f9e74c8cf85f375c3
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境记录
+        run: |
+          mkdir -p /tmp/probe
+          { sw_vers; xcodebuild -version; uname -m; cmake --version | head -1; } | tee /tmp/probe/env.txt
+
+      - name: 克隆 concord（钉 commit）
+        run: |
+          git clone --filter=blob:none "$CONCORD_REPO" /tmp/concord
+          git -C /tmp/concord checkout "$CONCORD_COMMIT"
+          git -C /tmp/concord log -1 --format='%H %cs %s' | tee /tmp/probe/concord-commit.txt
+
+      - name: 装 Rust 工具链与 iOS target
+        id: toolchain
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd /tmp/concord
+          TC=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          echo "toolchain=$TC" | tee /tmp/probe/toolchain.txt
+          rustup toolchain install "$TC" --profile minimal 2>&1 | tail -5
+          rustup target add --toolchain "$TC" aarch64-apple-ios 2>&1 | tail -5
+          rustup run "$TC" rustc --version | tee -a /tmp/probe/toolchain.txt
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: concord-cargo-${{ env.CONCORD_COMMIT }}
+
+      # 探针 A（主）：上游 bins/ios 原样，staticlib，含 script(QuickJS/MITM) feature
+      - name: "探针 A: cargo build --release -p concord-ios (aarch64-apple-ios)"
+        id: probe_a
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd /tmp/concord
+          time cargo build --release --target aarch64-apple-ios -p concord-ios 2>&1 | tee /tmp/probe/a.log | tail -30
+
+      # 探针 B（A 失败才跑）：engine 去掉 script feature，定位 QuickJS 是否卡点
+      - name: "探针 B: cargo build --release -p concord-engine --no-default-features"
+        id: probe_b
+        if: steps.probe_a.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd /tmp/concord
+          time cargo build --release --target aarch64-apple-ios -p concord-engine --no-default-features 2>&1 | tee /tmp/probe/b.log | tail -30
+
+      # 探针 C（A 失败才跑）：只编 ffi 层，定位卡点在 engine 以下还是 ffi
+      - name: "探针 C: cargo build --release -p concord-ffi"
+        id: probe_c
+        if: steps.probe_a.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd /tmp/concord
+          time cargo build --release --target aarch64-apple-ios -p concord-ffi 2>&1 | tee /tmp/probe/c.log | tail -30
+
+      - name: 产物核对（体积/架构/导出符号）
+        if: always()
+        run: |
+          {
+            ls -lh /tmp/concord/target/aarch64-apple-ios/release/*.a 2>/dev/null || echo "无 .a 产物"
+            for a in /tmp/concord/target/aarch64-apple-ios/release/libconcord_ios.a; do
+              [ -f "$a" ] || continue
+              echo "== $a"
+              stat -f 'bytes=%z' "$a"
+              lipo -info "$a" || true
+              echo "-- concord_* 导出符号 --"
+              nm -gU "$a" 2>/dev/null | grep -i ' T _concord_' | sort -u || echo "(nm 无输出)"
+              echo "-- 未定义符号计数（链接时需系统框架补齐的量级参考）--"
+              nm -gu "$a" 2>/dev/null | sort -u | wc -l
+            done
+          } | tee /tmp/probe/artifact.txt
+
+      - name: 生成 RESULT.md 并提交回分支
+        if: always()
+        env:
+          OUT_A: ${{ steps.probe_a.outcome }}
+          OUT_B: ${{ steps.probe_b.outcome }}
+          OUT_C: ${{ steps.probe_c.outcome }}
+          OUT_TC: ${{ steps.toolchain.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p core-test
+          {
+            echo "# Concord iOS 核心编译实测结果"
+            echo
+            echo "- run: $RUN_URL"
+            echo "- concord commit: $(cat /tmp/probe/concord-commit.txt 2>/dev/null)"
+            echo "- 工具链步骤: $OUT_TC"
+            echo "- 探针 A \`cargo build --release --target aarch64-apple-ios -p concord-ios\`（上游 bins/ios，含 script/QuickJS）: **$OUT_A**"
+            echo "- 探针 B \`cargo build --release --target aarch64-apple-ios -p concord-engine --no-default-features\`（去 QuickJS）: **$OUT_B**（skipped=A 已过）"
+            echo "- 探针 C \`cargo build --release --target aarch64-apple-ios -p concord-ffi\`: **$OUT_C**（skipped=A 已过）"
+            echo
+            echo "## 环境"; echo '```'; cat /tmp/probe/env.txt /tmp/probe/toolchain.txt 2>/dev/null; echo '```'
+            echo "## 产物核对"; echo '```'; cat /tmp/probe/artifact.txt 2>/dev/null; echo '```'
+            for p in a b c; do
+              if [ -f /tmp/probe/$p.log ]; then
+                echo "## 探针 $(echo $p | tr a-z A-Z) 日志尾部（最后 100 行）"
+                echo '```'; tail -100 /tmp/probe/$p.log; echo '```'
+                echo "## 探针 $(echo $p | tr a-z A-Z) error 行摘录"
+                echo '```'; grep -E '^error|error\[|panicked|FAILED|fatal error' /tmp/probe/$p.log | head -40; echo '```'
+              fi
+            done
+          } > core-test/RESULT.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add core-test/RESULT.md
+          git commit -m "flclash-ios: Concord iOS 编译实测结果 [skip ci]" || echo "无变更"
+          git pull --rebase origin main || true; git push origin HEAD:main
+
+      - name: 以探针 A 结果定 job 成败
+        if: always()
+        run: |
+          if [ "${{ steps.probe_a.outcome }}" = "success" ]; then
+            echo "探针 A 通过：concord-ios staticlib 编译成功"
+          else
+            echo "探针 A 未通过，见 RESULT.md"; exit 1
+          fi

@@ -1,0 +1,183 @@
+name: FlClash iOS Probe (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "probe/**"
+      - ".github/workflows/flclash-ios-probe.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flclash-ios-probe
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, package and verify unsigned IPA
+        id: build
+        continue-on-error: true
+        run: |
+          set -u
+          SUMMARY="$GITHUB_WORKSPACE/probe-summary.md"
+          LOG="$GITHUB_WORKSPACE/probe-build.log"
+          : > "$SUMMARY"
+          : > "$LOG"
+          STATUS=success
+          note() { echo "$1" >> "$SUMMARY"; echo "$1"; }
+          run_step() {
+            desc="$1"; shift
+            echo "== $desc ==" >> "$LOG"
+            if "$@" >> "$LOG" 2>&1; then
+              note "- ✅ $desc"
+            else
+              note "- ❌ $desc（见下方日志尾部）"
+              STATUS=failure
+            fi
+          }
+
+          cd probe
+          note "## 构建步骤"
+          run_step "安装 XcodeGen" brew install xcodegen
+          if [ "$STATUS" = success ]; then
+            run_step "XcodeGen 生成工程" xcodegen generate
+          fi
+          if [ "$STATUS" = success ]; then
+            echo "== xcodebuild ==" >> "$LOG"
+            xcodebuild -project FlClashProbe.xcodeproj -scheme FlClashProbe \
+              -configuration Release -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build >> "$LOG" 2>&1
+            if [ $? -eq 0 ]; then
+              note "- ✅ xcodebuild 未签名构建（CODE_SIGNING_ALLOWED=NO）"
+            else
+              note "- ❌ xcodebuild 未签名构建（见下方日志尾部）"
+              STATUS=failure
+            fi
+          fi
+
+          APP="build/Build/Products/Release-iphoneos/FlClashProbe.app"
+          IPA="$GITHUB_WORKSPACE/FlClashProbe-unsigned.ipa"
+          if [ "$STATUS" = success ]; then
+            rm -rf Payload
+            mkdir -p Payload
+            cp -R "$APP" Payload/
+            (cd . && zip -qr "$IPA" Payload)
+            note "- ✅ 打包 Payload/FlClashProbe.app → FlClashProbe-unsigned.ipa"
+          fi
+
+          note ""
+          note "## 验包"
+          if [ -f "$IPA" ]; then
+            SIZE=$(stat -f%z "$IPA")
+            note "- IPA 体积：$SIZE 字节"
+            LISTING=$(unzip -l "$IPA")
+            if echo "$LISTING" | grep -q "Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/"; then
+              note "- ✅ appex 在包内：Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex"
+            else
+              note "- ❌ appex 不在包内"
+              STATUS=failure
+            fi
+            APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "Payload/FlClashProbe.app/Info.plist" 2>/dev/null || echo "读取失败")
+            EXT_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/Info.plist" 2>/dev/null || echo "读取失败")
+            EXT_POINT=$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/Info.plist" 2>/dev/null || echo "读取失败")
+            EXT_CLASS=$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPrincipalClass' "Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/Info.plist" 2>/dev/null || echo "读取失败")
+            note "- 主 App Bundle ID：\`$APP_ID\`（期望 com.lalve.livecontainer）"
+            note "- 扩展 Bundle ID：\`$EXT_ID\`（期望 com.lalve.livecontainer.tunnel）"
+            note "- NSExtensionPointIdentifier：\`$EXT_POINT\`（期望 com.apple.networkextension.packet-tunnel）"
+            note "- NSExtensionPrincipalClass：\`$EXT_CLASS\`"
+            [ "$APP_ID" = "com.lalve.livecontainer" ] || STATUS=failure
+            [ "$EXT_ID" = "com.lalve.livecontainer.tunnel" ] || STATUS=failure
+            [ "$EXT_POINT" = "com.apple.networkextension.packet-tunnel" ] || STATUS=failure
+            note ""
+            note "### IPA 内容清单（unzip -l）"
+            note '```'
+            echo "$LISTING" >> "$SUMMARY"
+            note '```'
+          else
+            note "- ❌ IPA 未产出"
+            STATUS=failure
+          fi
+
+          note ""
+          note "## Entitlements 源文件核对"
+          note "### App/FlClashProbe.entitlements"
+          note '```xml'
+          cat App/FlClashProbe.entitlements >> "$SUMMARY"
+          note '```'
+          note "### Tunnel/FlClashTunnel.entitlements"
+          note '```xml'
+          cat Tunnel/FlClashTunnel.entitlements >> "$SUMMARY"
+          note '```'
+          note ""
+          note "注：未签名构建（CODE_SIGNING_ALLOWED=NO）下 entitlements 不嵌入包内，"
+          note "签名时由签名工具按描述文件与上述规格应用；两份 entitlements 已随 artifact 一并上传。"
+
+          if [ "$STATUS" != success ]; then
+            note ""
+            note "## 构建日志尾部（最后 120 行）"
+            note '```'
+            tail -n 120 "$LOG" >> "$SUMMARY"
+            note '```'
+          fi
+
+          echo "$STATUS" > "$GITHUB_WORKSPACE/probe-status.txt"
+          cat "$SUMMARY"
+          [ "$STATUS" = success ]
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClashProbe-unsigned-ipa
+          if-no-files-found: warn
+          path: |
+            FlClashProbe-unsigned.ipa
+            probe/App/FlClashProbe.entitlements
+            probe/Tunnel/FlClashTunnel.entitlements
+            probe/README.md
+
+      - name: Write RESULT.md back to branch
+        if: always()
+        run: |
+          set -u
+          STATUS=$(cat probe-status.txt 2>/dev/null || echo failure)
+          RESULT=probe/RESULT.md
+          {
+            echo "# FlClash iOS 探针构建结果"
+            echo ""
+            if [ "$STATUS" = success ]; then
+              echo "- 结论：✅ 成功，FlClashProbe-unsigned.ipa 已产出（artifact: FlClashProbe-unsigned-ipa）"
+            else
+              echo "- 结论：❌ 失败，见下方步骤与日志尾部"
+            fi
+            echo "- Run：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "- 触发提交：${{ github.sha }}"
+            echo "- Runner：macos-26（GitHub 免费通道）"
+            echo "- 时间（UTC）：$(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo ""
+            cat probe-summary.md 2>/dev/null || echo "（无摘要，构建步骤未产出）"
+          } > "$RESULT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$RESULT"
+          if git diff --cached --quiet; then
+            echo "RESULT.md 无变化，不提交"
+          else
+            git commit -m "probe: 构建结果回写 RESULT.md ($STATUS) [skip ci]"
+            git pull --rebase origin main || true; git push origin HEAD:main
+          fi
+
+      - name: Fail job if build failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1

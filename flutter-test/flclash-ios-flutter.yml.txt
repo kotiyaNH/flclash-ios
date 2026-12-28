@@ -1,0 +1,281 @@
+# FlClash iOS 移植第零阶段 · 第 3 路：Flutter iOS 空壳构建探针
+# 一次 run 分步收集全部证据，不接核心、不做功能、不签名、不发 Release。
+# 探针顺序：clone --recursive -> flutter create 补 ios/ -> pub get -> pod install
+#   -> 默认 hooks 构建（预判 native Rust hook 因 triple 表无 iOS 爆）
+#   -> 关 build_assets 再构建（空壳判定）-> 摘要 RESULT.md 提交回本分支。
+name: flclash-ios-flutter-probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/flclash-ios-flutter.yml'
+      - 'flutter-test/README.md'
+      # RESULT.md 由本 workflow 自己提交，故意不列入触发路径，避免自触发循环。
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flclash-ios-flutter-probe
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: '3.50.3'   # 上游 README/CI 口径（pubspec 要求 >=3.50.0）
+  GO_VERSION: '1.27.3'        # 上游 CI 口径
+  # SRC/LOGS 在首步写 GITHUB_ENV（workflow 级 env 用不了 runner 上下文）
+
+jobs:
+  probe:
+    runs-on: macos-26   # 与 save-decrypt build-ipa.yml 同镜像口径
+    timeout-minutes: 45
+    steps:
+      - name: Checkout 本仓 main（RESULT 回写落点）
+        uses: actions/checkout@v4
+
+      - name: 环境记录
+        id: env_info
+        continue-on-error: true
+        run: |
+          echo "SRC=$GITHUB_WORKSPACE/FlClash-src" >> "$GITHUB_ENV"
+          echo "LOGS=$RUNNER_TEMP/probe-logs" >> "$GITHUB_ENV"
+          export LOGS="$RUNNER_TEMP/probe-logs"
+          mkdir -p "$LOGS"
+          {
+            echo "runner: $(uname -m) $(sw_vers -productName) $(sw_vers -productVersion)"
+            xcodebuild -version
+            echo "pod: $(pod --version 2>/dev/null || echo none)"
+            echo "git: $(git --version)"
+          } | tee "$LOGS/00-env.log"
+
+      - name: 装 Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: 装 Go ${{ env.GO_VERSION }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: 装 Rust stable（含 iOS target，探针备用）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: 版本汇总
+        id: versions
+        continue-on-error: true
+        run: |
+          {
+            flutter --version
+            go version
+            rustc --version
+            cargo --version
+          } 2>&1 | tee "$LOGS/01-versions.log"
+
+      - name: Clone FlClash --recursive
+        id: clone
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          git clone --recursive https://github.com/concord-net/FlClash.git "$SRC" 2>&1 | tee "$LOGS/02-clone.log"
+          cd "$SRC"
+          {
+            echo "HEAD: $(git rev-parse HEAD)"
+            echo "HEAD_DATE: $(git log -1 --format=%ci)"
+            echo "HEAD_MSG: $(git log -1 --format=%s)"
+            git submodule status
+            ls -d ios 2>/dev/null || echo "ios/ 不存在（预期）"
+          } | tee -a "$LOGS/02-clone.log"
+
+      - name: flutter create 补 ios/（备份并还原 pubspec/main.dart）
+        id: create_ios
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$SRC"
+          cp pubspec.yaml "$RUNNER_TEMP/pubspec.yaml.bak"
+          cp pubspec.lock "$RUNNER_TEMP/pubspec.lock.bak" 2>/dev/null || true
+          cp lib/main.dart "$RUNNER_TEMP/main.dart.bak"
+          flutter create --platforms=ios --project-name fl_clash --org com.example . 2>&1 | tee "$LOGS/03-create.log"
+          cp "$RUNNER_TEMP/pubspec.yaml.bak" pubspec.yaml
+          cp "$RUNNER_TEMP/pubspec.lock.bak" pubspec.lock 2>/dev/null || true
+          cp "$RUNNER_TEMP/main.dart.bak" lib/main.dart
+          {
+            echo "--- create 后 git status（还原三文件之后）---"
+            git status --porcelain | head -n 60
+            echo "--- ios/ 内容 ---"
+            ls ios/
+            grep -m1 'PRODUCT_BUNDLE_IDENTIFIER' ios/Runner.xcodeproj/project.pbxproj || true
+          } | tee -a "$LOGS/03-create.log"
+
+      - name: Probe A · flutter pub get（默认 hooks）
+        id: pub_get
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$SRC"
+          flutter pub get 2>&1 | tee "$LOGS/04-pubget.log"
+
+      - name: Probe B · pod install
+        id: pod_install
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$SRC/ios"
+          pod install 2>&1 | tee "$LOGS/05-pod.log"
+          echo "--- Podfile.lock 中的 pods ---" | tee -a "$LOGS/05-pod.log"
+          sed -n '/^PODS:/,/^DEPENDENCIES:/p' Podfile.lock 2>/dev/null | head -n 60 | tee -a "$LOGS/05-pod.log"
+
+      - name: Probe C · flutter build ios --release --no-codesign（默认 hooks=true，预判 native hook 爆）
+        id: build_default
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$SRC"
+          flutter build ios --release --no-codesign 2>&1 | tee "$LOGS/06-build-default.log"
+
+      - name: Probe D · 关 build_assets 后再构建（空壳判定）
+        id: build_shell
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$SRC"
+          # 上游 CI 对 flutter test 用同样手法关两个 hook（yq 改 pubspec），此处 sed 等价。
+          sed -i '' 's/build_assets: true/build_assets: false/g' pubspec.yaml
+          grep -A4 'hooks:' pubspec.yaml | tee "$LOGS/07-build-shell.log"
+          flutter pub get 2>&1 | tee -a "$LOGS/07-build-shell.log"
+          flutter build ios --release --no-codesign 2>&1 | tee -a "$LOGS/07-build-shell.log"
+
+      - name: 产物检查（.app 体积/链接库/Info.plist）
+        id: artifact_check
+        continue-on-error: true
+        run: |
+          APP="$SRC/build/ios/iphoneos/Runner.app"
+          {
+            if [ -d "$APP" ]; then
+              echo "APP_EXISTS: yes"
+              du -sh "$APP"
+              du -sh "$APP/Frameworks" 2>/dev/null || true
+              ls "$APP/Frameworks" 2>/dev/null || echo "(无 Frameworks 目录)"
+              /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist" 2>/dev/null || true
+              echo "--- Runner 二进制链接库 ---"
+              otool -L "$APP/Runner" 2>/dev/null | head -n 30 || true
+            else
+              echo "APP_EXISTS: no"
+              ls "$SRC/build/ios" 2>/dev/null || echo "(无 build/ios)"
+            fi
+          } | tee "$LOGS/08-artifact.log"
+
+      - name: 上传探针日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flclash-ios-flutter-probe-logs
+          path: ${{ runner.temp }}/probe-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: 生成 RESULT.md 并提交回 main
+        if: always()
+        env:
+          OUT_CLONE: ${{ steps.clone.outcome }}
+          OUT_CREATE: ${{ steps.create_ios.outcome }}
+          OUT_PUBGET: ${{ steps.pub_get.outcome }}
+          OUT_POD: ${{ steps.pod_install.outcome }}
+          OUT_BUILD_DEFAULT: ${{ steps.build_default.outcome }}
+          OUT_BUILD_SHELL: ${{ steps.build_shell.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -u
+          OUT="flutter-test/RESULT.md"
+          mkdir -p "$(dirname "$OUT")"
+          excerpt() {
+            # $1=日志文件 $2=最多行数；抓 error/fail 关键行，没有就给尾巴
+            if [ -f "$1" ]; then
+              grep -i -E 'error|failed|exception|no rust target|unsupported|not found|undefined symbol' "$1" | head -n "$2" || tail -n "$2" "$1"
+            else
+              echo "(日志缺失: $1)"
+            fi
+          }
+          {
+            echo "# FlClash iOS 空壳构建探针 RESULT"
+            echo
+            echo "- run: $RUN_URL"
+            echo "- 时间(UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- runner: macos-26"
+            echo
+            echo "## 环境与版本"
+            echo '```'
+            cat "$LOGS/00-env.log" 2>/dev/null || echo "(缺失)"
+            cat "$LOGS/01-versions.log" 2>/dev/null || echo "(缺失)"
+            echo '```'
+            echo
+            echo "## FlClash 上游"
+            echo '```'
+            grep -E 'HEAD:|HEAD_DATE:|HEAD_MSG:|ios/ 不存在' "$LOGS/02-clone.log" 2>/dev/null || echo "(缺失)"
+            grep -E '^ [0-9a-f]{40}|^-[0-9a-f]{40}|^\+[0-9a-f]{40}' "$LOGS/02-clone.log" 2>/dev/null || true
+            echo '```'
+            echo
+            echo "## 各步成败"
+            echo
+            echo "| 步骤 | outcome |"
+            echo "|---|---|"
+            echo "| clone --recursive | $OUT_CLONE |"
+            echo "| flutter create 补 ios/ | $OUT_CREATE |"
+            echo "| Probe A pub get | $OUT_PUBGET |"
+            echo "| Probe B pod install | $OUT_POD |"
+            echo "| Probe C build（默认 hooks=true） | $OUT_BUILD_DEFAULT |"
+            echo "| Probe D build（build_assets=false 空壳） | $OUT_BUILD_SHELL |"
+            echo
+            echo "## flutter create 改动面"
+            echo '```'
+            sed -n '/create 后 git status/,$p' "$LOGS/03-create.log" 2>/dev/null | head -n 70 || echo "(缺失)"
+            echo '```'
+            echo
+            echo "## Probe A pub get 关键行"
+            echo '```'
+            excerpt "$LOGS/04-pubget.log" 15
+            echo '```'
+            echo
+            echo "## Probe B pod install 关键行"
+            echo '```'
+            excerpt "$LOGS/05-pod.log" 25
+            sed -n '/Podfile.lock 中的 pods/,$p' "$LOGS/05-pod.log" 2>/dev/null | head -n 40 || true
+            echo '```'
+            echo
+            echo "## Probe C 默认构建关键报错"
+            echo '```'
+            excerpt "$LOGS/06-build-default.log" 30
+            echo '--- 尾巴 ---'
+            tail -n 15 "$LOGS/06-build-default.log" 2>/dev/null || true
+            echo '```'
+            echo
+            echo "## Probe D 空壳构建关键报错"
+            echo '```'
+            excerpt "$LOGS/07-build-shell.log" 30
+            echo '--- 尾巴 ---'
+            tail -n 15 "$LOGS/07-build-shell.log" 2>/dev/null || true
+            echo '```'
+            echo
+            echo "## 产物"
+            echo '```'
+            cat "$LOGS/08-artifact.log" 2>/dev/null || echo "(缺失)"
+            echo '```'
+          } > "$OUT"
+          cat "$OUT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$OUT"
+          if git diff --cached --quiet; then
+            echo "RESULT 无变化，不提交"
+          else
+            git commit -m "flutter-test: 空壳构建探针 RESULT（run ${{ github.run_id }}） [skip ci]"
+            git pull --rebase origin main || true; git push origin HEAD:main
+          fi
