@@ -748,7 +748,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         monitor.start(queue: DispatchQueue.global(qos: .utility))
     }
 
-    private func handlePathUpdate(_ path: NWPath) {
+    private func handlePathUpdate(_ path: Network.NWPath) {
         // 签名 = 接口集合（名+类型）+ 状态 + 双栈/计量属性，变化才通知核心。
         let interfaces = path.availableInterfaces
             .map { "\($0.name):\($0.type)" }
@@ -760,7 +760,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let running = tunRunning
         let previous = lastPathSignature
         let wasUnsatisfied = pathWasUnsatisfied
-        if path.status != .satisfied {
+        if path.status != Network.NWPath.Status.satisfied {
             // 断网期不通知核心关连接（可能是瞬时抖动），只记状态，
             // 恢复 satisfied 时再统一通知接口已变。
             pathWasUnsatisfied = true
