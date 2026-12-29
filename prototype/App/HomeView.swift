@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 首页（原版仪表盘）：大开关卡、流量曲线、模式切换、
 /// 当前节点/代理组概览、连接数。
@@ -13,6 +14,10 @@ struct HomeView: View {
     var body: some View {
         PageScaffold(title: "FlClash") {
             switchCard
+            if let failure = tunnel.lastFailure,
+               !tunnel.isConnected || failure.source == "fallback" {
+                failureCard(failure)
+            }
             trafficCard
             modeCard
             overviewCard
@@ -65,9 +70,59 @@ struct HomeView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                if tunnel.status == .connecting
+                    || tunnel.status == .reasserting {
+                    // 探针问到的扩展当前阶段，连上之前也看得见进展。
+                    Text(tunnel.probeStageText ?? "等待扩展启动…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.primary)
+                        .multilineTextAlignment(.center)
+                }
             }
             .frame(maxWidth: .infinity)
         }
+    }
+
+    // MARK: - 失败卡（未连接且有定版失败记录时）
+
+    private func failureCard(_ failure: TunnelFailure) -> some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.error)
+                    Text(failure.stageTitle)
+                        .font(.headline)
+                        .foregroundStyle(Theme.error)
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string =
+                            failure.copyText + startupLogCopySuffix
+                    } label: {
+                        Label("复制详情", systemImage: "doc.on.doc")
+                            .font(.callout)
+                    }
+                }
+                Text(failure.message)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("发生时间：\(Format.dateTime(failure.at))"
+                     + (failure.stage.map { " · 阶段 \($0)" } ?? ""))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("去工具页看启动日志") { selectedTab = 3 }
+                    .font(.callout)
+            }
+        }
+    }
+
+    /// 复制详情时附带启动日志尾巴，方便整段发出去排查。
+    private var startupLogCopySuffix: String {
+        guard !tunnel.startupLogs.isEmpty else { return "" }
+        return "\n\n\(tunnel.startupLogsTitle)：\n"
+            + tunnel.startupLogs.suffix(50).joined(separator: "\n")
     }
 
     private var switchSubtitle: String {
@@ -96,11 +151,15 @@ struct HomeView: View {
         }
         Task {
             do {
-                let yaml = try profiles.yaml(for: profile)
+                let prepared = try profiles.sanitizedYAML(for: profile)
+                let selections = settings.selectedProxies.filter {
+                    prepared.usableNames.isEmpty
+                        || prepared.usableNames.contains($0.value)
+                }
                 await tunnel.start(
-                    profileName: profile.name, yaml: yaml,
+                    profileName: profile.name, yaml: prepared.yaml,
                     mode: settings.mode,
-                    selectedProxies: settings.selectedProxies,
+                    selectedProxies: selections,
                     settings: settings.coreSettingsPayload,
                     onDemand: settings.onDemand
                 )

@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 
 /// 日志（原版工具-日志）：级别筛选、搜索、自动刷新、复制、清空本地视图。
-/// 日志来自运行中的核心；未连接时明确提示。
+/// 未连接不整页替换：顶部横幅说明状态，下面照常显示启动日志段
+/// （本次/上次）与已缓存核心日志，失败时证据就在这一页。
 struct LogsView: View {
     @EnvironmentObject private var tunnel: TunnelManager
     @State private var errorText: String?
@@ -45,46 +46,69 @@ struct LogsView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .disabled(!tunnel.isConnected || isLoading)
+                .disabled(!canRefresh || isLoading)
                 .accessibilityLabel("刷新日志")
             }
 
             if !tunnel.isConnected {
+                // 横幅只占一小块，下面的启动日志/缓存日志照常显示。
                 Card {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("隧道未连接")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tunnel.status == .connecting
+                             ? "连接中，正在等扩展启动日志…"
+                             : "隧道未连接")
                             .font(.headline)
-                        Text("日志来自运行中的核心，先在首页开启。")
-                            .font(.callout)
+                        if let failure = tunnel.lastFailure {
+                            Text("上次失败：\(failure.stageTitle)")
+                                .font(.callout)
+                                .foregroundStyle(Theme.error)
+                                .textSelection(.enabled)
+                        }
+                        Text("下方是启动日志与已缓存的核心日志；"
+                             + "实时日志需先在首页开启。")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
-            } else if filtered.isEmpty {
-                Card {
-                    Text(isLoading ? "正在读取日志…" : "没有符合条件的日志。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                Card(padding: 12) {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 4) {
+            }
+
+            Card(padding: 12) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            if !filteredStartupLogs.isEmpty {
+                                sectionTitle(tunnel.startupLogsTitle)
+                                ForEach(
+                                    Array(filteredStartupLogs.enumerated()),
+                                    id: \.offset
+                                ) { _, line in
+                                    startupLine(line)
+                                }
+                            }
+                            sectionTitle(tunnel.isConnected
+                                         ? "核心日志"
+                                         : "核心日志（已缓存）")
+                            if filtered.isEmpty {
+                                Text(emptyCoreText)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 4)
+                            } else {
                                 ForEach(filtered) { entry in
                                     logLine(entry)
                                 }
                             }
                         }
-                        .frame(maxHeight: .infinity)
-                        .onChange(of: filtered.count) { _, _ in
-                            if let last = filtered.last {
-                                proxy.scrollTo(last.id, anchor: .bottom)
-                            }
+                    }
+                    .frame(maxHeight: .infinity)
+                    .onChange(of: filtered.count) { _, _ in
+                        if tunnel.isConnected, let last = filtered.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
                         }
-                        .onAppear {
-                            if let last = filtered.last {
-                                proxy.scrollTo(last.id, anchor: .bottom)
-                            }
+                    }
+                    .onAppear {
+                        if tunnel.isConnected, let last = filtered.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
                         }
                     }
                 }
@@ -105,18 +129,19 @@ struct LogsView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button {
-                        UIPasteboard.general.string =
-                            filtered.map { $0.line }.joined(separator: "\n")
+                        UIPasteboard.general.string = copyText
                     } label: {
                         Label("复制当前日志", systemImage: "doc.on.doc")
                     }
-                    .disabled(filtered.isEmpty)
+                    .disabled(filtered.isEmpty
+                              && filteredStartupLogs.isEmpty)
                     Button(role: .destructive) {
                         tunnel.clearLogsLocally()
                     } label: {
                         Label("清空本地视图", systemImage: "trash")
                     }
-                    .disabled(tunnel.logs.isEmpty)
+                    .disabled(tunnel.logs.isEmpty
+                              && tunnel.startupLogs.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -125,7 +150,7 @@ struct LogsView: View {
         .task(id: autoRefresh) {
             guard autoRefresh else { return }
             while !Task.isCancelled {
-                if tunnel.isConnected {
+                if canRefresh {
                     await loadAsync()
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -135,6 +160,56 @@ struct LogsView: View {
             if connected {
                 load()
             }
+        }
+    }
+
+    /// connected 可拉实时日志；connecting 可拉启动日志。
+    private var canRefresh: Bool {
+        tunnel.isConnected || tunnel.status == .connecting
+            || tunnel.status == .reasserting
+    }
+
+    private var emptyCoreText: String {
+        if isLoading { return "正在读取日志…" }
+        if !tunnel.logs.isEmpty { return "没有符合条件的核心日志。" }
+        return tunnel.isConnected
+            ? "核心暂未输出日志。"
+            : "暂无已缓存的核心日志。"
+    }
+
+    private var copyText: String {
+        var parts: [String] = []
+        if !filteredStartupLogs.isEmpty {
+            parts.append(tunnel.startupLogsTitle + "：\n"
+                         + filteredStartupLogs.joined(separator: "\n"))
+        }
+        if !filtered.isEmpty {
+            parts.append("核心日志：\n"
+                         + filtered.map { $0.line }.joined(separator: "\n"))
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.subheadline.bold())
+            .padding(.top, 8)
+            .padding(.bottom, 2)
+    }
+
+    private func startupLine(_ line: String) -> some View {
+        Text(line)
+            .font(.system(.caption, design: .monospaced))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 启动日志只受搜索过滤，不受级别筛选（无级别字段）。
+    private var filteredStartupLogs: [String] {
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return tunnel.startupLogs }
+        return tunnel.startupLogs.filter {
+            $0.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -179,7 +254,7 @@ struct LogsView: View {
     }
 
     private func loadAsync() async {
-        guard tunnel.isConnected, !isLoading else { return }
+        guard canRefresh, !isLoading else { return }
         isLoading = true
         do {
             try await tunnel.refreshLogs()

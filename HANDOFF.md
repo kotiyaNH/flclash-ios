@@ -1,5 +1,13 @@
 # HANDOFF
 
+## 2026-12-29 真机首测故障修复（隧道秒停/代理列表空）
+
+- 真机证据：订阅导入成功（用量/到期正常），点开隧道立即停止、代理列表空、失败原因不可见。
+- 根因判断：配置裸喂核心，config.apply 被整份拒绝即停隧道；失败原因只进扩展内存日志随进程消失，主 App 未取 fetchLastDisconnectError；代理列表只依赖核心在线数据。
+- 修复：Shared/ConfigSanitizer 一级清洗冲突段/重名/进程规则、二级激进降级；扩展 apply 三级降级+fallback 空配置保活、12 阶段打点+落盘面包屑+错误编码回传、status/logs 带 stage/lastError/startupLogs、proxies 归一化、settings 逐项应用、geo 种子加固；主 App attemptID 对账+fetchLastDisconnectError 分类、首页失败卡、日志页启动段、本地 YAML 解析离线代理列表（VLESS/AnyTLS/Hysteria2/自动组）、配置预检报告+复制诊断。
+- 构建链：yml.txt 修核心步 nm 裸命令误判、验包步 set +e、concord target 缓存拆 restore/save；实际 workflow 需浏览器整文件替换为 txt。
+- 本地验证：selfcheck 过25/不过0/警告3（均可解释）；swiftc -parse 全文件过；ConfigSanitizer 真编译样本断言过。真机待验。
+
 ## 2026-12-29 连夜完美复刻（自查与文档一路）
 
 - 原型构建 run 52360847920 自 02:43 CST 排队：连接器只读核对远端

@@ -3,10 +3,14 @@ import Foundation
 // MARK: - 与隧道扩展的命令契约（sendProviderMessage，JSON）
 //
 // 请求：{"cmd": <命令名>, ...参数}
-//   status                 -> {running, version?, mode?, connectionCount?}
+//   status                 -> {running, version?, mode?, connectionCount?,
+//                              stage?, stageTitle?, attemptID?, lastError?,
+//                              lastErrorStage?, previousAttempt?, startupLogTail?}
 //   traffic                -> {upRate, downRate, upTotal, downTotal}（B/s、B）
-//   logs                   -> {logs: [String] | [{time, level, message}]}
-//   proxies                -> {groups: [{name, type, now, all: [{name, type, delay}]}]}
+//   logs                   -> {logs: [String] | [{time, level, message}],
+//                              startupLogs?: [String]}
+//   proxies                -> {groups: [{name, type, now, all: [{name, type, delay}]}]
+//                              | {组名: {type, now, all, order}}}
 //   select  {group, name}  -> {}
 //   mode    {mode?}        -> {mode}；无参查询，带参设置 rule|global|direct
 //   connections            -> {connections: [{id, host, destinationPort, network,
@@ -20,7 +24,11 @@ import Foundation
 // 响应平铺顶层 JSON；错误 {"error": "..."}。旧版 {"ok": false} 一并兼容。
 // 隧道未运行时主 App 不发消息、明确报错，不假装生效；
 // 模式/节点/设置可离线预选，启动时经 providerConfiguration 带入
-// （configYAML / mode / selectedProxies / settings）。
+// （configYAML / name / mode / selectedProxies / settings /
+//  attemptID / sanitized）。attemptID 每次开启新生成，扩展在 status
+// 与启动失败 error 里回带，主 App 靠它把失败证据对到本次尝试；
+// 启动失败 error 的 domain 为扩展 ID + ".start"，code 为阶段序号，
+// 描述带 "[attempt:<id> stage:<raw>]" 前缀。
 
 enum TunnelCommand: String {
     case status
@@ -141,6 +149,48 @@ struct CoreStatus: Equatable {
     var version: String?
     var mode: String?
     var connectionCount: Int?
+    /// 扩展当前启动阶段 raw 值（connecting 探针期间也有）。
+    var stage: String?
+    /// 阶段的人话标题，界面直接展示。
+    var stageTitle: String?
+    /// 核心拒绝配置等非致命错误：隧道 connected 但核心以空配置保活时带原因。
+    var lastError: String?
+    var lastErrorStage: String?
+    /// 扩展回带的本次尝试 ID，与主 App 发出的一致才算对上。
+    var attemptID: String?
+}
+
+/// 一次开启失败的定版记录：首页失败卡与日志页都读它，
+/// 落盘后 App 重启也能回看上次为什么没连上。
+struct TunnelFailure: Codable, Equatable {
+    /// 失败阶段 raw 值（扩展 stage / error 前缀里的 stage），未知为 nil。
+    var stage: String?
+    /// 阶段人话标题，如「隧道已连接但配置被核心拒绝」。
+    var stageTitle: String
+    /// 原因全文（可选中、可复制，不截断）。
+    var message: String
+    var at: Date
+    /// 证据来源：disconnectError（扩展干净失败）/ crash（崩溃或被回收）/
+    /// notStarted（扩展没起来）/ dropped（连上后掉线）/
+    /// fallback（connected 但配置被拒）/ startRequest（保存或发出请求就失败）。
+    var source: String
+    var attemptID: String?
+
+    /// 「复制详情」用的纯文本：标题、时间、阶段、尝试 ID、原因齐全。
+    var copyText: String {
+        var lines = [
+            "FlClash 开启失败：\(stageTitle)",
+            "时间：\(Format.dateTime(at))",
+        ]
+        if let stage {
+            lines.append("阶段：\(stage)")
+        }
+        if let attemptID {
+            lines.append("尝试 ID：\(attemptID)")
+        }
+        lines.append("原因：\(message)")
+        return lines.joined(separator: "\n")
+    }
 }
 
 /// 一条活动连接（connections 命令）。
@@ -214,8 +264,48 @@ enum ProviderResponse {
             version: dict["version"] as? String,
             mode: dict["mode"] as? String,
             connectionCount: (dict["connectionCount"] as? NSNumber)?.intValue
-                ?? (dict["connections"] as? NSNumber)?.intValue
+                ?? (dict["connections"] as? NSNumber)?.intValue,
+            stage: nonEmptyString(dict["stage"]),
+            stageTitle: nonEmptyString(dict["stageTitle"]),
+            lastError: nonEmptyString(dict["lastError"]),
+            lastErrorStage: nonEmptyString(dict["lastErrorStage"]),
+            attemptID: nonEmptyString(dict["attemptID"])
         )
+    }
+
+    /// status 响应里的启动日志尾巴（connecting 探针/connected 都可能带）。
+    static func startupLogTail(from dict: [String: Any]) -> [String] {
+        stringLines(dict["startupLogTail"])
+    }
+
+    /// logs 响应里的启动日志全量段。
+    static func startupLogs(from dict: [String: Any]) -> [String] {
+        stringLines(dict["startupLogs"])
+    }
+
+    private static func nonEmptyString(_ value: Any?) -> String? {
+        guard let text = value as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return text
+    }
+
+    /// [String] 直收；单字符串按行拆；字典行取 message/msg。
+    private static func stringLines(_ value: Any?) -> [String] {
+        if let lines = value as? [Any] {
+            return lines.compactMap { item in
+                if let line = item as? String { return line }
+                if let entry = item as? [String: Any] {
+                    return (entry["message"] as? String)
+                        ?? (entry["msg"] as? String)
+                }
+                return nil
+            }
+        }
+        if let text = value as? String, !text.isEmpty {
+            return text.components(separatedBy: "\n")
+        }
+        return []
     }
 
     static func mode(from dict: [String: Any]) -> ProxyMode? {
@@ -243,39 +333,67 @@ enum ProviderResponse {
         }
     }
 
+    /// 兼容两种形态：数组 [{name, type, now, all}] 与字典
+    /// {组名: {type, now, all, order}}（字典形按 order 升序，
+    /// 无 order 的排后面并按组名稳定排序）。
     static func proxyGroups(from dict: [String: Any]) -> [ProxyGroup] {
-        let rawGroups = (dict["groups"] as? [Any])
-            ?? (dict["proxies"] as? [Any])
-            ?? []
-        return rawGroups.compactMap { item in
-            guard let group = item as? [String: Any],
-                  let name = group["name"] as? String else { return nil }
-            let rawNodes = (group["all"] as? [Any])
-                ?? (group["nodes"] as? [Any])
-                ?? (group["proxies"] as? [Any])
-                ?? []
-            let nodes: [ProxyNode] = rawNodes.compactMap { node in
-                if let nodeName = node as? String {
-                    return ProxyNode(name: nodeName, type: nil, delay: nil)
-                }
-                guard let nodeDict = node as? [String: Any],
-                      let nodeName = nodeDict["name"] as? String else { return nil }
-                return ProxyNode(
-                    name: nodeName,
-                    type: nodeDict["type"] as? String,
-                    delay: (nodeDict["delay"] as? NSNumber)?.intValue
-                        ?? (nodeDict["value"] as? NSNumber)?.intValue
-                )
+        if let rawGroups = (dict["groups"] as? [Any])
+            ?? (dict["proxies"] as? [Any]) {
+            return rawGroups.compactMap { item in
+                guard let group = item as? [String: Any],
+                      let name = group["name"] as? String else { return nil }
+                return proxyGroup(name: name, from: group)
             }
-            return ProxyGroup(
-                name: name,
-                type: group["type"] as? String,
-                now: (group["now"] as? String)
-                    ?? (group["selected"] as? String)
-                    ?? (group["current"] as? String),
-                nodes: nodes
+        }
+        if let groupDict = (dict["groups"] as? [String: Any])
+            ?? (dict["proxies"] as? [String: Any]) {
+            let entries: [(order: Int, name: String, group: ProxyGroup)] =
+                groupDict.compactMap { key, value in
+                    guard let group = value as? [String: Any] else { return nil }
+                    let name = (group["name"] as? String) ?? key
+                    let order = (group["order"] as? NSNumber)?.intValue
+                        ?? Int.max
+                    return (order: order, name: name,
+                            group: proxyGroup(name: name, from: group))
+                }
+            return entries
+                .sorted { lhs, rhs in
+                    if lhs.order != rhs.order { return lhs.order < rhs.order }
+                    return lhs.name < rhs.name
+                }
+                .map { $0.group }
+        }
+        return []
+    }
+
+    private static func proxyGroup(
+        name: String, from group: [String: Any]
+    ) -> ProxyGroup {
+        let rawNodes = (group["all"] as? [Any])
+            ?? (group["nodes"] as? [Any])
+            ?? (group["proxies"] as? [Any])
+            ?? []
+        let nodes: [ProxyNode] = rawNodes.compactMap { node in
+            if let nodeName = node as? String {
+                return ProxyNode(name: nodeName, type: nil, delay: nil)
+            }
+            guard let nodeDict = node as? [String: Any],
+                  let nodeName = nodeDict["name"] as? String else { return nil }
+            return ProxyNode(
+                name: nodeName,
+                type: nodeDict["type"] as? String,
+                delay: (nodeDict["delay"] as? NSNumber)?.intValue
+                    ?? (nodeDict["value"] as? NSNumber)?.intValue
             )
         }
+        return ProxyGroup(
+            name: name,
+            type: group["type"] as? String,
+            now: (group["now"] as? String)
+                ?? (group["selected"] as? String)
+                ?? (group["current"] as? String),
+            nodes: nodes
+        )
     }
 
     static func connections(from dict: [String: Any]) -> [ConnectionInfo] {
@@ -361,5 +479,13 @@ enum Format {
     /// 速率 B/s -> "1.23 MB/s"
     static func rate(_ value: Int64) -> String {
         bytes(value) + "/s"
+    }
+
+    /// 失败时间 -> "2026年12月29日 15:43:08"（跟随系统地区）。
+    static func dateTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .medium
+        return formatter.string(from: date)
     }
 }

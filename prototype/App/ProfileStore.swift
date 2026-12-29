@@ -20,10 +20,26 @@ struct Profile: Identifiable, Codable, Equatable {
     var totalBytes: Int64?
     /// 到期时间（Unix 秒）。
     var expireAt: Int64?
+    /// 导入/更新时 ConfigSanitizer 预检报告（节点数/跳过数/诊断文本）。
+    /// 旧版 index.json 没有这个键、或预检解析失败时为 nil，
+    /// 界面显示「未能预检」，开启时按原文尝试，不假装检查过。
+    var report: ConfigReport?
 
     var usedBytes: Int64? {
         guard uploadBytes != nil || downloadBytes != nil else { return nil }
         return (uploadBytes ?? 0) + (downloadBytes ?? 0)
+    }
+
+    // report 是预检缓存、不是配置身份，故手动比较其余字段。
+    static func == (lhs: Profile, rhs: Profile) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name
+            && lhs.sourceURL == rhs.sourceURL
+            && lhs.updatedAt == rhs.updatedAt
+            && lhs.fileName == rhs.fileName
+            && lhs.uploadBytes == rhs.uploadBytes
+            && lhs.downloadBytes == rhs.downloadBytes
+            && lhs.totalBytes == rhs.totalBytes
+            && lhs.expireAt == rhs.expireAt
     }
 }
 
@@ -33,6 +49,7 @@ enum ProfileError: LocalizedError {
     case badURL
     case downloadFailed(String)
     case fileMissing
+    case noUsableProxy
 
     var errorDescription: String? {
         switch self {
@@ -46,6 +63,10 @@ enum ProfileError: LocalizedError {
             return "下载订阅失败：\(reason)"
         case .fileMissing:
             return "配置正文文件丢失，请重新导入"
+        case .noUsableProxy:
+            return "这份配置里没有找到任何代理节点，也没有 proxy-provider，"
+                + "导入了也开不起来。请检查订阅链接/内容是否完整，"
+                + "或是不是下到了错误页面"
         }
     }
 }
@@ -54,6 +75,11 @@ enum ProfileError: LocalizedError {
 final class ProfileStore: ObservableObject {
     @Published private(set) var profiles: [Profile] = []
     @Published private(set) var selectedID: UUID?
+    /// 当前配置在本地解析出的代理组（隧道未连接时代理页展示/预选用）。
+    @Published private(set) var localGroups: [ProxyGroup] = []
+    /// 本地解析警告（锚点展开不了、provider 节点拿不到、重名等），
+    /// 代理页横幅展示，不假装列表完整。
+    @Published private(set) var localParseWarnings: [String] = []
 
     private static let selectedKey = "flclash.selectedProfileID"
 
@@ -80,6 +106,7 @@ final class ProfileStore: ObservableObject {
         if selected == nil {
             selectedID = profiles.first?.id
         }
+        reloadLocalCatalog()
     }
 
     // MARK: - 导入
@@ -132,13 +159,14 @@ final class ProfileStore: ObservableObject {
         }
         let result = try await download(url)
         let yaml = Self.normalize(result.yaml)
-        try validate(yaml)
+        let report = try validate(yaml)
         try yaml.write(
             to: directory.appendingPathComponent(profile.fileName),
             atomically: true, encoding: .utf8
         )
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[index].updatedAt = Date()
+            profiles[index].report = report
             if let info = result.info {
                 profiles[index].uploadBytes = info.upload
                 profiles[index].downloadBytes = info.download
@@ -147,6 +175,7 @@ final class ProfileStore: ObservableObject {
             }
             persistIndex()
         }
+        reloadLocalCatalog()
     }
 
     /// 更新全部订阅；逐份独立成败，返回失败清单（名称+原因），不中断其余。
@@ -167,6 +196,7 @@ final class ProfileStore: ObservableObject {
     func select(_ profile: Profile) {
         selectedID = profile.id
         UserDefaults.standard.set(profile.id.uuidString, forKey: Self.selectedKey)
+        reloadLocalCatalog()
     }
 
     func rename(_ profile: Profile, to newName: String) {
@@ -191,6 +221,7 @@ final class ProfileStore: ObservableObject {
             }
         }
         persistIndex()
+        reloadLocalCatalog()
     }
 
     /// 读取配置正文（开启隧道时传给扩展）。
@@ -202,11 +233,59 @@ final class ProfileStore: ObservableObject {
         return text
     }
 
+    /// 开启隧道前预处理（一级清洗）：返回剔掉与 iOS 隧道冲突内容后的
+    /// 配置副本与报告，调用方把 yaml 换成副本、selections 按
+    /// usableNames（保留且受支持的节点名）修剪。aggressive 二级降级
+    /// （删 provider/未知类型节点）不在主 App 预先做，留给扩展在
+    /// apply 失败时重试，免得一上来就把 provider 节点全删掉。
+    /// 处理后零可用节点且没有 provider 可加载（或整份解析不确定）时
+    /// 回退原文——宁可让核心按原文试，也不能把空配置塞给它。
+    /// 正文文件丢失仍抛 fileMissing，与 yaml(for:) 一致。
+    func sanitizedYAML(for profile: Profile) throws -> SanitizedConfig {
+        let original = try yaml(for: profile)
+        let result = ConfigSanitizer.process(original, aggressive: false)
+        if result.report.usableProxyCount == 0,
+           result.report.providerCount == 0 {
+            return SanitizedConfig(
+                yaml: original,
+                report: profile.report ?? result.report,
+                usableNames: result.usableNames
+            )
+        }
+        return result
+    }
+
+    /// 重读当前配置正文，刷新本地代理目录（代理页离线展示/预选）。
+    /// init/select/save/refresh/delete 后都会调；无选中配置时清空。
+    func reloadLocalCatalog() {
+        guard let profile = selected else {
+            localGroups = []
+            localParseWarnings = []
+            return
+        }
+        guard let text = try? yaml(for: profile) else {
+            localGroups = []
+            localParseWarnings = ["当前配置正文文件丢失，请重新导入"]
+            return
+        }
+        let parsed = LocalProxyCatalog.parse(yaml: text)
+        localGroups = parsed.groups
+        var warnings = parsed.warnings
+        if let report = profile.report, report.skippedCount > 0 {
+            warnings.insert(
+                "预检：开启时将跳过 \(report.skippedCount) 项不兼容内容"
+                    + "（详见配置页「复制诊断」）",
+                at: 0
+            )
+        }
+        localParseWarnings = warnings
+    }
+
     // MARK: - 内部
 
     private func save(yaml rawYAML: String, name: String, sourceURL: String?, info: SubscriptionInfo? = nil) throws -> Profile {
         let yaml = Self.normalize(rawYAML)
-        try validate(yaml)
+        let report = try validate(yaml)
         let id = UUID()
         let fileName = "\(id.uuidString).yaml"
         try yaml.write(
@@ -217,7 +296,8 @@ final class ProfileStore: ObservableObject {
             id: id, name: name.trimmingCharacters(in: .whitespaces), sourceURL: sourceURL,
             updatedAt: Date(), fileName: fileName,
             uploadBytes: info?.upload, downloadBytes: info?.download,
-            totalBytes: info?.total, expireAt: info?.expire
+            totalBytes: info?.total, expireAt: info?.expire,
+            report: report
         )
         profiles.append(profile)
         persistIndex()
@@ -225,6 +305,7 @@ final class ProfileStore: ObservableObject {
         if selectedID == nil {
             select(profile)
         }
+        reloadLocalCatalog()
         return profile
     }
 
@@ -246,9 +327,14 @@ final class ProfileStore: ObservableObject {
         return decoded
     }
 
-    /// 最小校验：非空、含 YAML 键值结构。真正的配置合法性由核心在扩展里判定，
-    /// 核心报错会经隧道状态/日志回显，主 App 不在这里冒充校验通过。
-    private func validate(_ yaml: String) throws {
+    /// 导入校验：先挡空内容/HTML 错误页/非 YAML，再用 ConfigSanitizer
+    /// 预检并返回报告（存进 Profile，配置卡展示 summary）。
+    /// 整份解析不确定（一个顶层键都没读到）不拦导入，返回 nil
+    /// （report=nil，界面明说未能预检）；
+    /// 只有确凿查出零节点且零 provider 时才拒绝导入并说明原因，
+    /// 免得导入一份开不起来的空配置还以为成功。真正的配置合法性
+    /// 仍由核心在扩展里判定，核心报错经隧道状态/日志回显。
+    private func validate(_ yaml: String) throws -> ConfigReport? {
         let trimmed = yaml.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ProfileError.emptyContent }
         // 订阅链接填错时常下到 HTML 错误页，先挡掉。
@@ -261,6 +347,17 @@ final class ProfileStore: ObservableObject {
             return !text.hasPrefix("#") && text.contains(":")
         }
         guard hasKeyValue else { throw ProfileError.notYAML }
+        let result = ConfigSanitizer.process(yaml, aggressive: false)
+        // 一个顶层键都没读到 = 解析不确定（纯 flow 文档等），
+        // 不凭零计数拒绝导入，report 记 nil 明说未能预检。
+        guard !result.report.topLevelKeys.isEmpty else {
+            return nil
+        }
+        if result.report.proxyCount == 0,
+           result.report.providerCount == 0 {
+            throw ProfileError.noUsableProxy
+        }
+        return result.report
     }
 
     /// 下载订阅：带 Clash 系 UA（部分服务按 UA 下发格式），

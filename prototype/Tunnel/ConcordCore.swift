@@ -106,7 +106,45 @@ enum ConcordError: LocalizedError {
             var text = message
             if let kind, !kind.isEmpty { text += "（\(kind)）" }
             if let issues = data?["issues"] as? [Any], !issues.isEmpty {
+                // 带前 5 条 issues 原文：只报条数时真机无从定位是哪条配置坏了。
                 text += "，共 \(issues.count) 处配置问题"
+                var shown: [String] = []
+                for issue in issues.prefix(5) {
+                    if let issueText = issue as? String {
+                        shown.append(issueText)
+                    } else if let issueObject = issue as? [String: Any] {
+                        // 常见形状 {path, message} / {code, message}：拼可读原文，
+                        // 认不出的形状退回 JSON 原文，不猜字段。
+                        var parts: [String] = []
+                        if let path = issueObject["path"] as? String, !path.isEmpty {
+                            parts.append(path)
+                        }
+                        if let code = issueObject["code"] as? String, !code.isEmpty {
+                            parts.append(code)
+                        }
+                        if let issueMessage = issueObject["message"] as? String,
+                           !issueMessage.isEmpty {
+                            parts.append(issueMessage)
+                        }
+                        if parts.isEmpty,
+                           let data = try? JSONSerialization.data(
+                               withJSONObject: issueObject, options: [.sortedKeys]),
+                           let json = String(data: data, encoding: .utf8) {
+                            parts.append(json)
+                        }
+                        if !parts.isEmpty {
+                            shown.append(parts.joined(separator: "："))
+                        }
+                    } else {
+                        shown.append(String(describing: issue))
+                    }
+                }
+                if !shown.isEmpty {
+                    text += "：" + shown.joined(separator: "；")
+                    if issues.count > shown.count {
+                        text += "；…其余 \(issues.count - shown.count) 处略"
+                    }
+                }
             }
             return text
         case .badResponse(let method):

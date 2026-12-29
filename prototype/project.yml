@@ -50,6 +50,11 @@ targets:
           - Info.plist
           - "*.entitlements"
           - README.md
+      # 主 App 与扩展共用源码（ConfigSanitizer 等纯 Foundation 逻辑，
+      # 订阅导入预览与隧道启动清洗同一口径）
+      - path: Shared
+        excludes:
+          - README.md
     dependencies:
       # 扩展 embed 进主 App（PlugIns/FlClashPrototypeTunnel.appex）
       - target: FlClashPrototypeTunnel
@@ -95,6 +100,10 @@ targets:
           - README.md
           # geo 种子单独作资源声明（见下），避免被当源码重复处理
           - "Geo/**"
+      # 主 App 与扩展共用源码（ConfigSanitizer 等纯 Foundation 逻辑）
+      - path: Shared
+        excludes:
+          - README.md
       # geo 种子数据：CI 下载到 Tunnel/Geo/ 后生成工程，
       # 文件平铺进 appex 根目录。扩展首启须把它们拷到核心 home 目录
       # （appex 内只读，Concord 从 home 目录读 Country.mmdb / GeoSite.dat；

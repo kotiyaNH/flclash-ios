@@ -71,16 +71,54 @@ jobs:
           cd /tmp/concord
           TC=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           echo "toolchain=$TC" | tee /tmp/proto/toolchain.txt
+          # 给 concord target 缓存 key 用（rust 版本变化必须换 key）
+          echo "tc=$TC" >> "$GITHUB_OUTPUT"
           rustup toolchain install "$TC" --profile minimal 2>&1 | tail -5
           rustup target add --toolchain "$TC" aarch64-apple-ios 2>&1 | tail -5
           rustup run "$TC" rustc --version | tee -a /tmp/proto/toolchain.txt
+          # channel 若是 stable 这类滚动名，光靠 tc 钉不住版本，再记实际 rustc 版号
+          echo "rustc=$(rustup run "$TC" rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      # 缓存一律拆 restore/save：actions/cache 合体版的 post 保存步在
+      # job/step 失败时被 skip（post-if success），核心编 20 分钟失败一轮
+      # 就全白编。拆开后 save 步写 if: always() 紧跟核心步，失败也存，
+      # 下一轮增量续编。restore 失败不拦构建（continue-on-error）。
+      - name: 恢复 cargo registry 缓存
+        id: cargo-cache
+        if: steps.toolchain.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
           key: concord-cargo-${{ env.CONCORD_COMMIT }}
+
+      - name: 恢复 concord target 缓存
+        id: concord-cache
+        if: steps.toolchain.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          # 整棵 target：含 aarch64-apple-ios/release 的 deps/build/
+          # .fingerprint 与 host 侧 build script 产物，缺一块 cargo 就重编。
+          # 体积约数 GB（zstd 压缩后更小），在仓 10GB 缓存额度内；
+          # key 钉 concord commit + rust 版本 + 部署目标，任一变即新 key。
+          path: /tmp/concord/target
+          key: concord-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CONCORD_COMMIT }}-${{ steps.toolchain.outputs.tc }}-${{ steps.toolchain.outputs.rustc }}-ios${{ env.IPHONEOS_DEPLOYMENT_TARGET }}-v1
+          restore-keys: |
+            concord-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CONCORD_COMMIT }}-${{ steps.toolchain.outputs.tc }}-${{ steps.toolchain.outputs.rustc }}-
+
+      - name: 缓存命中后刷新 target 时间戳
+        if: steps.concord-cache.outputs.cache-matched-key != ''
+        run: |
+          # 源码是本轮新克隆的，mtime 比缓存产物新，cargo 按 mtime 判
+          # fingerprint 会误判全量重编。key 已钉死 commit+工具链、源码内容
+          # 与缓存产物必然一致，把产物 mtime 刷到现在即可让 cargo 走增量
+          # （真有变化时 fingerprint 哈希仍会触发对应 crate 重编）。
+          find /tmp/concord/target -exec touch {} + 2>/dev/null || true
+          echo "已恢复缓存 key：${{ steps.concord-cache.outputs.cache-matched-key }}"
+          ls -lh /tmp/concord/target/aarch64-apple-ios/release/libconcord_ios.a 2>/dev/null || echo "缓存内无 libconcord_ios.a（上轮未编完），增量续编"
 
       - name: 构建 concord-ios 静态库（aarch64-apple-ios release）
         id: core
@@ -101,12 +139,46 @@ jobs:
             nm -gU "$SRC" 2>/dev/null | grep -i ' T _concord_' | sort -u || echo "(nm 无输出)"
           } | tee /tmp/proto/core-artifact.txt
           # 链接前先验入口符号，缺了不用等 xcodebuild 才发现
-          # 先落文件再 grep：pipefail 下 grep -q 提前退出会让 nm 吃 SIGPIPE 误报失败
-          nm -gU "$SRC" > /tmp/proto/core-symbols.txt
+          # 先落文件再 grep：pipefail 下 grep -q 提前退出会让 nm 吃 SIGPIPE 误报失败。
+          # nm 本身也必须容错：117MB 归档里只要有成员无符号表/不识别，
+          # nm 打印完全部符号后仍以非零退出，裸跑会被 bash -e 当场杀步
+          # （run 52470144543 核心步 failure 即此：产物 grep 有 || echo
+          # 掩盖了 nm 非零、六符号齐全，裸 nm 这一行没有守卫）。
+          # 判定只认 grep 结果，nm 退出码仅记录。
+          if nm -gU "$SRC" > /tmp/proto/core-symbols.txt 2>/tmp/proto/core-nm.err; then
+            echo "nm 退出码 0"
+          else
+            echo "⚠️ nm 非零退出（$?），以符号 grep 结果为准；stderr 头部："
+            head -5 /tmp/proto/core-nm.err || true
+          fi
+          test -s /tmp/proto/core-symbols.txt || { echo "❌ nm 无任何符号输出"; exit 1; }
           for sym in _concord_start _concord_memory_pressure _concord_open_callback _concord_send _concord_close _concord_adopt_fd; do
-            grep -q " T $sym\$" /tmp/proto/core-symbols.txt || { echo "❌ 静态库缺符号 $sym"; exit 1; }
+            # 类型字母大小写都认、容忍行尾空白/CR：nm 格式细节不该误杀，
+            # 真缺符号时 grep 仍查不到、照样失败；最终以 xcodebuild 链接为准。
+            grep -Eq "[[:space:]][Tt][[:space:]]${sym}[[:space:]]*$" /tmp/proto/core-symbols.txt || { echo "❌ 静态库缺符号 $sym"; exit 1; }
             echo "✅ 符号 $sym"
           done
+
+      # 核心步后立刻存缓存（不等 job 结束的 post 步）：核心失败也存
+      # 部分 target，下一轮增量续编；精确命中时不重复存（同 key 再存
+      # 会被缓存服务拒绝）。存失败不拦构建。
+      - name: 保存 concord target 缓存（失败也存）
+        if: always() && steps.toolchain.outcome == 'success' && steps.concord-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/concord/target
+          key: concord-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CONCORD_COMMIT }}-${{ steps.toolchain.outputs.tc }}-${{ steps.toolchain.outputs.rustc }}-ios${{ env.IPHONEOS_DEPLOYMENT_TARGET }}-v1
+
+      - name: 保存 cargo registry 缓存（失败也存）
+        if: always() && steps.toolchain.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: concord-cargo-${{ env.CONCORD_COMMIT }}
 
       # ---- geo 种子数据（下到扩展资源，首启由扩展拷进核心 home 目录）----
       - name: 准备 geo 数据（Country.mmdb + GeoSite.dat）
@@ -262,26 +334,37 @@ jobs:
         if: steps.package.outcome == 'success'
         continue-on-error: true
         run: |
+          # 验包只认 STATUS 定成败，探针失败只记 STATUS=failure 并继续
+          # 把报告写完。GitHub 默认 shell 是 bash -e（无 pipefail），
+          # 只写 set -u 关不掉 -e：块内任一裸命令非零（PlistBuddy 读不到
+          # 键、nm 对无符号成员非零、unzip 异常）都会当场杀步，verify.txt
+          # 在「appex 在包内」后截断、cat 与 STATUS 判定都跑不到
+          # （run 52470144543 即此）。故显式关 -e 与 pipefail。
           set -u
+          set +e
+          set +o pipefail
           cd prototype
           IPA="$GITHUB_WORKSPACE/FlClashPrototype-unsigned.ipa"
           APP="Payload/FlClashPrototype.app"
           APPEX="$APP/PlugIns/FlClashPrototypeTunnel.appex"
           STATUS=success
           {
-            echo "IPA bytes=$(stat -f%z "$IPA")"
-            echo "app 磁盘占用：$(du -sh "$APP" | cut -f1)"
+            echo "IPA bytes=$(stat -f%z "$IPA" 2>/dev/null || echo 缺失)"
+            echo "app 磁盘占用：$(du -sh "$APP" 2>/dev/null | cut -f1)"
             echo "appex 磁盘占用：$(du -sh "$APPEX" 2>/dev/null | cut -f1)"
             echo "主 App 二进制 bytes=$(stat -f%z "$APP/FlClashPrototype" 2>/dev/null || echo 缺失)"
             echo "扩展二进制 bytes=$(stat -f%z "$APPEX/FlClashPrototypeTunnel" 2>/dev/null || echo 缺失)"
             echo ""
             if [ -d "$APPEX" ]; then echo "✅ appex 在包内：$APPEX"; else echo "❌ appex 不在包内"; STATUS=failure; fi
-            APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2>/dev/null || echo 读取失败)
-            EXT_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APPEX/Info.plist" 2>/dev/null || echo 读取失败)
-            EXT_POINT=$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$APPEX/Info.plist" 2>/dev/null || echo 读取失败)
-            EXT_CLASS=$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPrincipalClass' "$APPEX/Info.plist" 2>/dev/null || echo 读取失败)
-            APP_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" 2>/dev/null || echo 读取失败)
-            APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" 2>/dev/null || echo 读取失败)
+            # PlistBuddy 读不到键/文件即非零退出，统一走守卫函数：
+            # 失败只回「读取失败」让下方比对记 STATUS，绝不中断报告。
+            plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || echo 读取失败; }
+            APP_ID=$(plist "$APP/Info.plist" CFBundleIdentifier)
+            EXT_ID=$(plist "$APPEX/Info.plist" CFBundleIdentifier)
+            EXT_POINT=$(plist "$APPEX/Info.plist" NSExtension:NSExtensionPointIdentifier)
+            EXT_CLASS=$(plist "$APPEX/Info.plist" NSExtension:NSExtensionPrincipalClass)
+            APP_VER=$(plist "$APP/Info.plist" CFBundleShortVersionString)
+            APP_BUILD=$(plist "$APP/Info.plist" CFBundleVersion)
             echo "主 App Bundle ID：$APP_ID（期望 com.lalve.livecontainer）"
             echo "扩展 Bundle ID：$EXT_ID（期望 com.lalve.livecontainer.tunnel）"
             echo "NSExtensionPointIdentifier：$EXT_POINT"
@@ -292,15 +375,18 @@ jobs:
             [ "$EXT_POINT" = "com.apple.networkextension.packet-tunnel" ] || STATUS=failure
             [ "$APP_VER" = "0.1.0" ] && [ "$APP_BUILD" = "1" ] || STATUS=failure
             echo ""
-            # 原型保留符号表（project.yml STRIP_INSTALLED_PRODUCT=NO），nm 应能查到
-            if nm -gU "$APPEX/FlClashPrototypeTunnel" 2>/dev/null | grep -q ' T _concord_start$'; then
+            # 原型保留符号表（project.yml STRIP_INSTALLED_PRODUCT=NO），nm 应能查到。
+            # nm 先落文件再 grep：管道 grep -q 提前退出会让 nm 吃 SIGPIPE，
+            # 且 nm 非零退出不该中断验包，判定只认 grep 结果。
+            nm -gU "$APPEX/FlClashPrototypeTunnel" > /tmp/proto/appex-symbols.txt 2>/dev/null || true
+            if grep -Eq '[[:space:]][Tt][[:space:]]_concord_start[[:space:]]*$' /tmp/proto/appex-symbols.txt; then
               echo "✅ nm 查到 _concord_start（扩展二进制）"
             else
               echo "❌ nm 未查到 _concord_start（扩展二进制）——核心没链进去或被 strip"
               STATUS=failure
             fi
             echo "-- 扩展二进制 concord_* 符号 --"
-            nm -gU "$APPEX/FlClashPrototypeTunnel" 2>/dev/null | grep -i ' T _concord_' | sort -u || echo "(无)"
+            grep -iE '[[:space:]][Tt][[:space:]]_concord_' /tmp/proto/appex-symbols.txt | sort -u || echo "(无)"
             echo "-- 扩展二进制架构 --"
             lipo -info "$APPEX/FlClashPrototypeTunnel" || true
             echo ""
@@ -314,11 +400,15 @@ jobs:
             done
             echo ""
             echo "-- IPA 内容清单（unzip -l）--"
-            unzip -l "$IPA"
+            unzip -l "$IPA" || { echo "❌ unzip -l 失败，IPA 可能损坏"; STATUS=failure; }
           } > /tmp/proto/verify.txt
           # 不能用 { } | tee：管道进子 shell，STATUS 的失败赋值传不出来
           cat /tmp/proto/verify.txt
-          [ "$STATUS" = success ]
+          if [ "$STATUS" = success ]; then
+            echo "✅ 验包全过"
+          else
+            echo "❌ 验包未通过（见上）"; exit 1
+          fi
 
       - name: Upload artifact
         if: always()

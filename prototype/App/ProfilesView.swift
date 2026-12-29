@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ProfilesView: View {
@@ -14,6 +15,8 @@ struct ProfilesView: View {
     @State private var pendingSwitch: Profile?
     @State private var renaming: Profile?
     @State private var renameText = ""
+    /// 复制诊断等一次性成功提示（与 errorText 分开，不用红色吓人）。
+    @State private var noticeText: String?
 
     var body: some View {
         PageScaffold(title: "配置") {
@@ -64,6 +67,11 @@ struct ProfilesView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
 
+            if let noticeText {
+                Text(noticeText)
+                    .font(.callout)
+                    .foregroundStyle(Theme.primary)
+            }
             if let errorText {
                 Text(errorText)
                     .font(.callout)
@@ -133,6 +141,7 @@ struct ProfilesView: View {
                 Text(profile.sourceURL != nil ? "订阅配置" : "手动导入")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                reportLine(profile)
                 subscriptionInfo(profile)
                 Text("更新于 \(profile.updatedAt.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption)
@@ -153,6 +162,17 @@ struct ProfilesView: View {
                             renameText = profile.name
                             renaming = profile
                         }
+                        if let report = profile.report {
+                            Button("复制诊断") {
+                                UIPasteboard.general.string = report.diagnosticText
+                                errorText = nil
+                                noticeText = "「\(profile.name)」的诊断已复制，"
+                                    + "粘贴出来就能看预检细节"
+                            }
+                        } else {
+                            Button("复制诊断（未能预检）") {}
+                                .disabled(true)
+                        }
                         Button("删除", role: .destructive) {
                             profiles.delete(profile)
                         }
@@ -168,6 +188,21 @@ struct ProfilesView: View {
         )
     }
 
+    /// 预检摘要：有跳过项时警示色；没预检成功明说，不假装查过。
+    @ViewBuilder
+    private func reportLine(_ profile: Profile) -> some View {
+        if let report = profile.report {
+            Text(report.summary)
+                .font(.caption)
+                .foregroundStyle(report.skippedCount > 0
+                                 ? Color.orange : Color.secondary)
+        } else {
+            Text("未能预检（开启时将按原文尝试）")
+                .font(.caption)
+                .foregroundStyle(Color.orange)
+        }
+    }
+
     private func use(_ profile: Profile) {
         errorText = nil
         if tunnel.isConnected || tunnel.isTransitioning {
@@ -181,11 +216,19 @@ struct ProfilesView: View {
         profiles.select(profile)
         Task {
             do {
-                let yaml = try profiles.yaml(for: profile)
+                // 开启走预处理副本（剔不兼容内容），预选按可用名单修剪，
+                // 免得把已剔除的节点选择塞给核心。预处理回退原文时
+                // usableNames 为空，此时保留原预选让核心按原文试。
+                let sanitized = try profiles.sanitizedYAML(for: profile)
+                let selections = sanitized.usableNames.isEmpty
+                    ? settings.selectedProxies
+                    : settings.selectedProxies.filter {
+                        sanitized.usableNames.contains($0.value)
+                    }
                 await tunnel.restart(
-                    profileName: profile.name, yaml: yaml,
+                    profileName: profile.name, yaml: sanitized.yaml,
                     mode: settings.mode,
-                    selectedProxies: settings.selectedProxies,
+                    selectedProxies: selections,
                     settings: settings.coreSettingsPayload,
                     onDemand: settings.onDemand
                 )
