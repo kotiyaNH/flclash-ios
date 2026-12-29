@@ -1,5 +1,10 @@
 # HANDOFF
 
+## 2026-12-30 持续迭代审计修复（待真机复验）
+- Dart：apply 缺文件抛错、preview 坏订阅拒绝、_running 校准、patch 设置缓存/错误上抛、general 回读缓存、select 成功后落表、delay 缺失 -2、用量重置快照/总量回退处理、close 空列表不再关全部、连接强转安全、日志去重有界且只取一路、命令 15s 超时。
+- Tunnel：KVC fd 须 >2 且扫描验证为 utun；worker 自动回 2。
+- workflow txt：验包 nm 去 -g、全 Mach-O chmod 755、删全部 _CodeSignature（需浏览器整文件替换才生效）。
+
 ## 2026-12-29 原版 UI 包真机闪退修复
 
 - 根因（双路审计）：首帧 ConnectivityManager 走 else 桌面分支调未初始化

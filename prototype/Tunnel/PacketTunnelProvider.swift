@@ -750,12 +750,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func acquireTunnelFD() async throws -> Int32 {
         var diagnostics: [String] = []
         for attempt in 1...10 {
+            let scan = Self.scanUTunFDs()
             if let value = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? NSNumber,
-               value.int32Value >= 0 {
-                core.appendLog("utun fd 经 KVC 取得：\(value.int32Value)（第 \(attempt) 次）")
+               value.int32Value > 2,
+               scan.hits.contains(where: { $0.fd == value.int32Value }) {
+                core.appendLog("utun fd 经 KVC 取得并验证：\(value.int32Value)（第 \(attempt) 次）")
                 return value.int32Value
             }
-            let scan = Self.scanUTunFDs()
             if let hit = scan.hits.first {
                 core.appendLog("utun fd 经扫描取得：fd=\(hit.fd) 接口=\(hit.name)"
                     + "（第 \(attempt) 次，打开 fd 共 \(scan.openCount) 个，utun 候选 \(scan.hits.count) 个）")
@@ -2654,8 +2655,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private static func resolveWorkerThreads(
         _ raw: Any?
     ) -> (threads: Int, source: String, note: String?) {
-        let auto = min(max(ProcessInfo.processInfo.activeProcessorCount, 2),
-                       TunnelNet.maxWorkerThreads)
+        let auto = 2 // 核心 iOS 调优默认；显式设置仍可到上限，真机 A/B 前不自动放大
         guard let raw else { return (auto, "自动按核数封顶 \(TunnelNet.maxWorkerThreads)", nil) }
         guard let value = perfIntValue(raw) else {
             return (auto, "自动", "workerThreads 不是整数，已按自动 \(auto) 处理")

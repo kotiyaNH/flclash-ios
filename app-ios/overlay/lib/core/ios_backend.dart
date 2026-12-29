@@ -90,6 +90,7 @@ class _IosCoreApi implements CoreApi {
   // Usage differential accounting: extension totals are per tunnel run;
   // takeUsage returns the delta since the last ack as one entry, which
   // the original usage database ingests (cumulative, clearable there).
+  Map<String, Object?> _settingsCache = {'logLevel': 'warning', 'sniffing': false, 'ipv6': true};
   int _usageBaseUp = 0;
   int _usageBaseDown = 0;
   int _usagePendingId = 0;
@@ -99,10 +100,9 @@ class _IosCoreApi implements CoreApi {
     String cmd, [
     Map<String, Object?> args = const {},
   ]) async {
-    final raw = await _channel.invokeMapMethod<String, Object?>('command', {
-      'cmd': cmd,
-      ...args,
-    });
+    final raw = await _channel
+        .invokeMapMethod<String, Object?>('command', {'cmd': cmd, ...args})
+        .timeout(const Duration(seconds: 15));
     final map = raw ?? const <String, Object?>{};
     if (map['ok'] != true) {
       throw CoreMethodException(
@@ -207,7 +207,7 @@ class _IosCoreApi implements CoreApi {
       'name': _name,
       'mode': _mode,
       'selectedProxies': _selection,
-      'settings': {'logLevel': 'warning', 'sniffing': false},
+      'settings': _settingsCache,
       ...settings,
     });
     if (result?['ok'] != true) {
@@ -219,6 +219,8 @@ class _IosCoreApi implements CoreApi {
     _running = true;
     _usageBaseUp = 0;
     _usageBaseDown = 0;
+    _usagePending = const UsageBatch();
+    _usagePendingId = 0;
   }
 
   @override
@@ -240,10 +242,14 @@ class _IosCoreApi implements CoreApi {
     switch (profile) {
       case ComposeProfile(:final recipe):
         final file = File(recipe.source);
-        if (await file.exists()) {
-          _yaml = await file.readAsString();
-          _name = recipe.source.split('/').last;
+        if (!await file.exists()) {
+          throw const CoreMethodException(
+            code: 'rejected',
+            message: '订阅文件不存在，未切换配置',
+          );
         }
+        _yaml = await file.readAsString();
+        _name = recipe.source.split('/').last;
         for (final entry in recipe.patch) {
           if (entry.path.length == 1 && entry.path.first == 'mode') {
             _mode = '${entry.value}';
@@ -252,6 +258,7 @@ class _IosCoreApi implements CoreApi {
       case FallbackProfile():
         _yaml = 'mode: $_mode\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n';
     }
+    await engineStatus();
     if (_running) {
       // Hot re-apply on iOS means restarting the tunnel with new config.
       await stopEngine();
@@ -265,13 +272,9 @@ class _IosCoreApi implements CoreApi {
     _seq++;
     if (patch.mode != null) {
       _mode = patch.mode!;
-      if (_running) {
-        try {
-          await _cmd('mode', {'mode': _mode});
-        } catch (_) {}
-      }
+      if (_running) await _cmd('mode', {'mode': _mode});
     }
-    if (_running) {
+    {
       final settings = <String, Object?>{
         if (patch.logLevel != null) 'logLevel': patch.logLevel!.name,
         if (patch.ipv6 != null) 'ipv6': patch.ipv6,
@@ -284,10 +287,9 @@ class _IosCoreApi implements CoreApi {
         if (patch.unifiedDelay != null) 'unifiedDelay': patch.unifiedDelay,
         if (patch.tcpConcurrent != null) 'tcpConcurrent': patch.tcpConcurrent,
       };
-      if (settings.isNotEmpty) {
-        try {
-          await _cmd('settings', settings);
-        } catch (_) {}
+      _settingsCache = {..._settingsCache, ...settings};
+      if (_running && settings.isNotEmpty) {
+        await _cmd('settings', settings);
       }
     }
     return _seq;
@@ -298,11 +300,11 @@ class _IosCoreApi implements CoreApi {
     seq: _seq,
     general: GeneralSettings(
       mode: _mode,
-      logLevel: 'warning',
-      allowLan: false,
-      ipv6: true,
-      mixedPort: 0,
-      tcpConcurrent: true,
+      logLevel: '${_settingsCache['logLevel'] ?? 'warning'}',
+      allowLan: _settingsCache['allowLan'] == true,
+      ipv6: _settingsCache['ipv6'] != false,
+      mixedPort: _int(_settingsCache['mixedPort']),
+      tcpConcurrent: _settingsCache['tcpConcurrent'] != false,
       findProcessMode: 'off',
     ),
     selections: _selection,
@@ -327,7 +329,10 @@ class _IosCoreApi implements CoreApi {
     try {
       final text = await File(recipe.source).readAsString();
       final doc = loadYaml(text);
-      if (doc is! YamlMap) return const ProfilePreview();
+      if (doc is! YamlMap) {
+        if (document) return ProfilePreview(document: text);
+        throw const CoreMethodException(code: 'rejected', message: '订阅不是有效的 YAML 配置');
+      }
       List<OutboundRef> refs(String key) {
         final list = doc[key];
         if (list is! YamlList) return const [];
@@ -348,8 +353,11 @@ class _IosCoreApi implements CoreApi {
         rules: rules is YamlList ? rules.length : 0,
         document: document ? text : null,
       );
+    } on CoreMethodException {
+      rethrow;
     } catch (_) {
-      return const ProfilePreview();
+      if (document) return const ProfilePreview();
+      throw const CoreMethodException(code: 'rejected', message: '订阅解析失败，未导入');
     }
   }
 
@@ -419,10 +427,11 @@ class _IosCoreApi implements CoreApi {
 
   @override
   Future<SelectResult> selectProxy(String group, String proxy) async {
-    _selection[group] = proxy;
+    await engineStatus();
     if (_running) {
       await _cmd('select', {'group': group, 'name': proxy});
     }
+    _selection[group] = proxy;
     return (changed: true, seq: ++_seq);
   }
 
@@ -447,7 +456,7 @@ class _IosCoreApi implements CoreApi {
     return DelayResult(
       name: proxy,
       url: '${map['url'] ?? url ?? ''}',
-      value: _int(map['value']),
+      value: map['value'] is num ? _int(map['value']) : -2,
     );
   }
 
@@ -508,8 +517,13 @@ class _IosCoreApi implements CoreApi {
 
   @override
   Future<void> resetTraffic() async {
-    _usageBaseUp = 0;
-    _usageBaseDown = 0;
+    final map = await _cmdOrNull('traffic');
+    if (map != null) {
+      _usageBaseUp = _int(map['totalUp']);
+      _usageBaseDown = _int(map['totalDown']);
+    }
+    _usagePending = const UsageBatch();
+    _usagePendingId = 0;
   }
 
   @override
@@ -522,6 +536,8 @@ class _IosCoreApi implements CoreApi {
     if (map == null) return const UsageBatch();
     final totalUp = _int(map['totalUp']);
     final totalDown = _int(map['totalDown']);
+    if (totalUp < _usageBaseUp) _usageBaseUp = 0;
+    if (totalDown < _usageBaseDown) _usageBaseDown = 0;
     final up = totalUp - _usageBaseUp;
     final down = totalDown - _usageBaseDown;
     if (up <= 0 && down <= 0) return const UsageBatch();
@@ -576,17 +592,17 @@ class _IosCoreApi implements CoreApi {
           if (c is! Map) continue;
           list.add(
             ConnectionInfo(
-              id: int.tryParse('${c['id']}') ?? list.length,
+              id: int.tryParse('${c['id']}') ?? -1,
               start: 0,
               network: '${c['network'] ?? 'tcp'}',
               sourceIp: '',
               sourcePort: 0,
               destinationPort:
                   int.tryParse('${c['destinationPort']}') ?? 0,
-              host: c['host'] as String?,
+              host: c['host'] is String ? c['host'] as String : null,
               inboundType: 'tun',
               chains: [
-                for (final e in (c['chains'] as List? ?? const [])) '$e',
+                for (final e in (c['chains'] is List ? c['chains'] as List : const [])) '$e',
               ],
               providerChains: const [],
               rule: '${c['rule'] ?? ''}',
@@ -606,13 +622,11 @@ class _IosCoreApi implements CoreApi {
   @override
   Future<void> closeConnections({List<int>? ids}) async {
     if (!_running) return;
-    if (ids == null || ids.isEmpty) {
-      await _cmdOrNull('closeAllConnections');
+    if (ids == null) {
+      await _cmd('closeAllConnections');
     } else {
       for (final id in ids) {
-        try {
-          await _cmd('closeConnection', {'id': id});
-        } catch (_) {}
+        await _cmd('closeConnection', {'id': id});
       }
     }
   }
@@ -635,6 +649,7 @@ class _IosCoreApi implements CoreApi {
       final out = <LogEntry>[];
       void addLine(String text, String lvl) {
         if (text.isEmpty || !seen.add(text)) return;
+        if (seen.length > 2000) seen.remove(seen.first);
         out.add(
           LogEntry(
             level: lvl,
@@ -644,12 +659,6 @@ class _IosCoreApi implements CoreApi {
         );
       }
 
-      final startup = map?['startupLogs'];
-      if (startup is List) {
-        for (final e in startup) {
-          addLine('$e', 'info');
-        }
-      }
       final logs = map?['logs'];
       if (logs is List) {
         for (final e in logs) {
