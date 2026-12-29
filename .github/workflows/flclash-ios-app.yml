@@ -1,0 +1,306 @@
+name: flclash-ios-app
+# FlClash 原版 Flutter UI + 已验证 Packet Tunnel 扩展，未签名 IPA。
+# 暂存仓内，补入 .github/workflows/flclash-ios-app.yml 后生效
+# （连接器无 workflows 权限，须浏览器补）。结果回写 app-ios/RESULT.md。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app-ios/**"
+      - "prototype/Tunnel/**"
+      - "prototype/Shared/**"
+      - ".github/workflows/flclash-ios-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flclash-ios-app
+  cancel-in-progress: false
+
+env:
+  FLCLASH_REPO: https://github.com/concord-net/FlClash
+  FLCLASH_COMMIT: 3bd22c49e67c1ae805a6278d102bd317435ad844
+  CONCORD_REPO: https://github.com/concord-net/concord
+  CONCORD_COMMIT: 7305c410cbba7d09e75aef7f9e74c8cf85f375c3
+  FLUTTER_VERSION: 3.50.3
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+  GEO_TAG: latest
+  GEO_BASE: https://github.com/MetaCubeX/meta-rules-dat/releases/download
+
+jobs:
+  build:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: macos-15
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境记录
+        run: |
+          mkdir -p /tmp/appios
+          { sw_vers; xcodebuild -version; uname -m; } | tee /tmp/appios/env.txt
+
+      # ---- Concord 核心静态库（与 prototype 已验证链一致，带缓存）----
+      - name: 克隆 concord（钉 commit）
+        id: clone
+        continue-on-error: true
+        run: |
+          git clone --filter=blob:none "$CONCORD_REPO" /tmp/concord
+          git -C /tmp/concord checkout "$CONCORD_COMMIT"
+          git -C /tmp/concord log -1 --format='%H %cs %s' | tee /tmp/appios/concord-commit.txt
+
+      - name: 装 Rust 工具链与 iOS target
+        id: toolchain
+        if: steps.clone.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd /tmp/concord
+          TC=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          echo "tc=$TC" >> "$GITHUB_OUTPUT"
+          rustup toolchain install "$TC" --profile minimal 2>&1 | tail -3
+          rustup target add --toolchain "$TC" aarch64-apple-ios 2>&1 | tail -3
+          echo "rustc=$(rustup run "$TC" rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 concord target 缓存
+        id: concord-cache
+        if: steps.toolchain.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/concord/target
+          key: concord-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CONCORD_COMMIT }}-${{ steps.toolchain.outputs.tc }}-${{ steps.toolchain.outputs.rustc }}-ios${{ env.IPHONEOS_DEPLOYMENT_TARGET }}-v1
+          restore-keys: |
+            concord-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CONCORD_COMMIT }}-${{ steps.toolchain.outputs.tc }}-${{ steps.toolchain.outputs.rustc }}-
+
+      - name: 构建 concord-ios 静态库
+        id: core
+        if: steps.toolchain.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          if [ -d /tmp/concord/target ]; then find /tmp/concord/target -exec touch {} + 2>/dev/null || true; fi
+          cd /tmp/concord
+          time cargo build --release --target aarch64-apple-ios -p concord-ios 2>&1 | tee /tmp/appios/core.log | tail -20
+          SRC=/tmp/concord/target/aarch64-apple-ios/release/libconcord_ios.a
+          test -f "$SRC"
+          mkdir -p "$GITHUB_WORKSPACE/app-ios/build-tunnel"
+          cp "$SRC" "$GITHUB_WORKSPACE/app-ios/build-tunnel/libconcord_ios.a"
+          echo "libconcord_ios.a bytes=$(stat -f%z "$SRC")" | tee /tmp/appios/core-artifact.txt
+          nm -gU "$SRC" > /tmp/appios/core-symbols.txt 2>/dev/null || true
+          for sym in _concord_start _concord_memory_pressure _concord_open_callback _concord_send _concord_close _concord_adopt_fd; do
+            grep -Eq "[[:space:]][Tt][[:space:]]${sym}[[:space:]]*$" /tmp/appios/core-symbols.txt || { echo "❌ 缺符号 $sym"; exit 1; }
+          done
+          echo "✅ 六符号齐全"
+
+      - name: 保存 concord target 缓存（失败也存）
+        if: always() && steps.toolchain.outcome == 'success' && steps.concord-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/concord/target
+          key: concord-target-${{ runner.os }}-${{ runner.arch }}-${{ env.CONCORD_COMMIT }}-${{ steps.toolchain.outputs.tc }}-${{ steps.toolchain.outputs.rustc }}-ios${{ env.IPHONEOS_DEPLOYMENT_TARGET }}-v1
+
+      # ---- geo 种子 ----
+      - name: 准备 geo 数据
+        id: geo
+        continue-on-error: true
+        run: |
+          set -eu
+          GEO_DIR="$GITHUB_WORKSPACE/app-ios/build-tunnel/Tunnel/Geo"
+          mkdir -p "$GEO_DIR"
+          curl -fL --retry 3 -o "$GEO_DIR/Country.mmdb" "$GEO_BASE/$GEO_TAG/country.mmdb"
+          curl -fL --retry 3 -o "$GEO_DIR/GeoSite.dat" "$GEO_BASE/$GEO_TAG/geosite.dat"
+          ls -lh "$GEO_DIR" | tee /tmp/appios/geo.txt
+          test "$(stat -f%z "$GEO_DIR/Country.mmdb")" -gt 1000000
+          test "$(stat -f%z "$GEO_DIR/GeoSite.dat")" -gt 1000000
+
+      # ---- 隧道 appex ----
+      - name: 构建隧道扩展 appex
+        id: tunnel
+        if: steps.core.outcome == 'success' && steps.geo.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$GITHUB_WORKSPACE/app-ios/build-tunnel"
+          cp -R "$GITHUB_WORKSPACE/prototype/Tunnel/." Tunnel/
+          cp -R "$GITHUB_WORKSPACE/prototype/Shared" Shared
+          cp "$GITHUB_WORKSPACE/app-ios/tunnel-project.yml" project.yml
+          brew install xcodegen 2>&1 | tail -2
+          xcodegen generate
+          xcodebuild -project FlClashTunnel.xcodeproj -scheme FlClashTunnel \
+            -configuration Release -sdk iphoneos -derivedDataPath derived \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee /tmp/appios/tunnel.log | tail -30
+          APPEX=derived/Build/Products/Release-iphoneos/FlClashTunnel.appex
+          test -d "$APPEX"
+          echo "appex bytes=$(du -sk "$APPEX" | cut -f1)KB" | tee /tmp/appios/tunnel.txt
+
+      # ---- Flutter 原版 UI ----
+      - name: 克隆 FlClash 上游并叠 overlay
+        id: upstream
+        continue-on-error: true
+        run: |
+          set -eu
+          git clone --filter=blob:none "$FLCLASH_REPO" /tmp/flclash
+          cd /tmp/flclash
+          git checkout "$FLCLASH_COMMIT"
+          git config url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 plugins/prism_ui concord
+          cp -R "$GITHUB_WORKSPACE/app-ios/overlay/." .
+          python3 "$GITHUB_WORKSPACE/app-ios/tools/apply_overlay.py" | tee /tmp/appios/overlay.txt
+
+      - name: 装 Flutter
+        id: flutter
+        if: steps.upstream.outcome == 'success'
+        continue-on-error: true
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: 生成 iOS 工程并构建 Runner.app
+        id: flutterbuild
+        if: steps.flutter.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd /tmp/flclash
+          flutter --version | tee /tmp/appios/flutter.txt
+          flutter create --platforms=ios --org com.lalve --project-name fl_clash . 2>&1 | tail -5
+          # overlay 的 Runner 文件在 create 后再覆盖一次（create 会生成默认 AppDelegate）
+          cp "$GITHUB_WORKSPACE/app-ios/overlay/ios/Runner/AppDelegate.swift" ios/Runner/AppDelegate.swift
+          # Bundle ID 与部署目标定版
+          sed -i '' 's/PRODUCT_BUNDLE_IDENTIFIER = [^;]*/PRODUCT_BUNDLE_IDENTIFIER = com.lalve.livecontainer/g' ios/Runner.xcodeproj/project.pbxproj
+          sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*/IPHONEOS_DEPLOYMENT_TARGET = 17.0/g' ios/Runner.xcodeproj/project.pbxproj
+          grep -m2 PRODUCT_BUNDLE_IDENTIFIER ios/Runner.xcodeproj/project.pbxproj
+          flutter pub get 2>&1 | tee /tmp/appios/pubget.log | tail -20
+          flutter analyze --no-fatal-infos lib/core/ios_backend.dart lib/views/ios_access.dart 2>&1 | tee /tmp/appios/analyze.log | tail -30 || true
+          flutter build ios --release --no-codesign 2>&1 | tee /tmp/appios/flutter-build.log | tail -40
+          test -d build/ios/iphoneos/Runner.app
+
+      # ---- 组装 IPA ----
+      - name: 嵌入 appex 并打包 IPA
+        id: package
+        if: steps.tunnel.outcome == 'success' && steps.flutterbuild.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -eu
+          APP=/tmp/flclash/build/ios/iphoneos/Runner.app
+          APPEX="$GITHUB_WORKSPACE/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex"
+          mkdir -p "$APP/PlugIns"
+          cp -R "$APPEX" "$APP/PlugIns/"
+          # 显示名与版本定版
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName FlClash" "$APP/Info.plist" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string FlClash" "$APP/Info.plist"
+          rm -rf /tmp/Payload && mkdir -p /tmp/Payload
+          cp -R "$APP" /tmp/Payload/FlClash.app
+          (cd /tmp && zip -qr "$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa"
+
+      - name: 验包
+        id: verify
+        if: steps.package.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -u; set +e; set +o pipefail
+          IPA="$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa"
+          APP=/tmp/Payload/FlClash.app
+          APPEX="$APP/PlugIns/FlClashTunnel.appex"
+          STATUS=success
+          {
+            echo "IPA bytes=$(stat -f%z "$IPA" 2>/dev/null || echo 缺失)"
+            plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || echo 读取失败; }
+            APP_ID=$(plist "$APP/Info.plist" CFBundleIdentifier)
+            EXT_ID=$(plist "$APPEX/Info.plist" CFBundleIdentifier)
+            EXT_POINT=$(plist "$APPEX/Info.plist" NSExtension:NSExtensionPointIdentifier)
+            echo "主 App Bundle ID：$APP_ID（期望 com.lalve.livecontainer）"
+            echo "扩展 Bundle ID：$EXT_ID（期望 com.lalve.livecontainer.tunnel）"
+            echo "NSExtensionPointIdentifier：$EXT_POINT"
+            [ "$APP_ID" = "com.lalve.livecontainer" ] || STATUS=failure
+            [ "$EXT_ID" = "com.lalve.livecontainer.tunnel" ] || STATUS=failure
+            [ "$EXT_POINT" = "com.apple.networkextension.packet-tunnel" ] || STATUS=failure
+            [ -d "$APP/Frameworks/App.framework" ] && echo "✅ Flutter App.framework 在包内" || { echo "❌ 无 App.framework"; STATUS=failure; }
+            for g in Country.mmdb GeoSite.dat; do
+              [ -f "$APPEX/$g" ] && echo "✅ geo $g" || { echo "❌ geo 缺 $g"; STATUS=failure; }
+            done
+            nm -gU "$APPEX/FlClashTunnel" > /tmp/appios/appex-symbols.txt 2>/dev/null || true
+            grep -Eq '[[:space:]][Tt][[:space:]]_concord_start[[:space:]]*$' /tmp/appios/appex-symbols.txt \
+              && echo "✅ _concord_start" || { echo "❌ 无 _concord_start"; STATUS=failure; }
+            unzip -l "$IPA" | head -40
+          } > /tmp/appios/verify.txt
+          cat /tmp/appios/verify.txt
+          [ "$STATUS" = success ] || exit 1
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-iOS-unsigned-ipa
+          if-no-files-found: warn
+          path: |
+            FlClash-iOS-unsigned.ipa
+            prototype/App/*.entitlements
+            prototype/Tunnel/*.entitlements
+            app-ios/README.md
+
+      - name: 生成 RESULT.md 并提交回分支
+        if: always()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p app-ios
+          {
+            echo "# FlClash iOS 原版 UI 构建结果"
+            echo
+            if [ "${{ steps.verify.outcome }}" = "success" ]; then
+              echo "- 结论：✅ 成功，FlClash-iOS-unsigned.ipa 已产出（artifact: FlClash-iOS-unsigned-ipa）"
+            else
+              echo "- 结论：❌ 未通过，见下方各步与日志尾部"
+            fi
+            echo "- run: $RUN_URL"
+            echo "- 触发提交: ${{ github.sha }}"
+            echo "- runner: macos-15"
+            echo "- 时间（UTC）: $(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo
+            echo "## 各步结果"
+            echo "- concord 克隆: ${{ steps.clone.outcome }}"
+            echo "- Rust 工具链: ${{ steps.toolchain.outcome }}"
+            echo "- 核心静态库: ${{ steps.core.outcome }}"
+            echo "- geo: ${{ steps.geo.outcome }}"
+            echo "- 隧道 appex: ${{ steps.tunnel.outcome }}"
+            echo "- 上游+overlay: ${{ steps.upstream.outcome }}"
+            echo "- Flutter 安装: ${{ steps.flutter.outcome }}"
+            echo "- Flutter 构建: ${{ steps.flutterbuild.outcome }}"
+            echo "- 打包: ${{ steps.package.outcome }}"
+            echo "- 验包: ${{ steps.verify.outcome }}"
+            echo
+            echo "## 环境"; echo '```'; cat /tmp/appios/env.txt /tmp/appios/flutter.txt 2>/dev/null || true; echo '```'
+            echo "## overlay"; echo '```'; cat /tmp/appios/overlay.txt 2>/dev/null || echo "(无)"; echo '```'
+            echo "## 验包"; echo '```'; cat /tmp/appios/verify.txt 2>/dev/null || echo "(未验包)"; echo '```'
+            for p in core tunnel pubget analyze flutter-build; do
+              if [ -f /tmp/appios/$p.log ]; then
+                echo "## $p 日志尾部（最后 80 行）"; echo '```'
+                tail -80 /tmp/appios/$p.log; echo '```'
+                echo "## $p error 摘录"; echo '```'
+                grep -E 'error:|Error:|FAILED|fatal error|Undefined symbols' /tmp/appios/$p.log | head -40 || true
+                echo '```'
+              fi
+            done
+          } > app-ios/RESULT.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app-ios/RESULT.md
+          if git diff --cached --quiet; then echo "RESULT 无变化"; else
+            git commit -m "app-ios: 构建结果回写 RESULT.md [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+          fi
+
+      - name: 以验包结果定 job 成败
+        if: always()
+        run: |
+          if [ "${{ steps.verify.outcome }}" = "success" ]; then echo "✅ 全过"; else echo "❌ 未通过，见 app-ios/RESULT.md"; exit 1; fi
