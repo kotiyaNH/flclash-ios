@@ -97,7 +97,7 @@ struct SettingsView: View {
     }
 
     /// 核心开关绑定：先落预选，运行时再热应用，失败回滚。
-    private func coreBinding(_ keyPath: WritableKeyPath<AppSettings, Bool>) -> Binding<Bool> {
+    private func coreBinding(_ keyPath: ReferenceWritableKeyPath<AppSettings, Bool>) -> Binding<Bool> {
         Binding(
             get: { settings[keyPath: keyPath] },
             set: { newValue in
