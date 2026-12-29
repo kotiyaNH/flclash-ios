@@ -42,7 +42,7 @@ env:
 jobs:
   build:
     if: github.actor != 'github-actions[bot]'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 110
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +103,10 @@ jobs:
           # 链接前先验入口符号，缺了不用等 xcodebuild 才发现
           # 先落文件再 grep：pipefail 下 grep -q 提前退出会让 nm 吃 SIGPIPE 误报失败
           nm -gU "$SRC" > /tmp/proto/core-symbols.txt
-          grep -q ' T _concord_start$' /tmp/proto/core-symbols.txt
+          for sym in _concord_start _concord_memory_pressure _concord_open_callback _concord_send _concord_close _concord_adopt_fd; do
+            grep -q " T $sym\$" /tmp/proto/core-symbols.txt || { echo "❌ 静态库缺符号 $sym"; exit 1; }
+            echo "✅ 符号 $sym"
+          done
 
       # ---- geo 种子数据（下到扩展资源，首启由扩展拷进核心 home 目录）----
       - name: 准备 geo 数据（Country.mmdb + GeoSite.dat）
@@ -355,7 +358,7 @@ jobs:
             fi
             echo "- run: $RUN_URL"
             echo "- 触发提交: ${{ github.sha }}"
-            echo "- runner: macos-26（GitHub 免费通道）"
+            echo "- runner: macos-15（GitHub 免费通道）"
             echo "- 时间（UTC）: $(date -u '+%Y-%m-%d %H:%M:%S')"
             echo "- concord commit: $(cat /tmp/proto/concord-commit.txt 2>/dev/null || echo 未克隆)"
             echo
@@ -371,7 +374,7 @@ jobs:
             echo "- 验包: $OUT_VERIFY"
             echo
             echo "## 环境"; echo '```'
-            cat /tmp/proto/env.txt /tmp/proto/toolchain.txt /tmp/proto/bridge.txt /tmp/proto/align.txt 2>/dev/null
+            cat /tmp/proto/env.txt /tmp/proto/toolchain.txt /tmp/proto/bridge.txt /tmp/proto/align.txt 2>/dev/null || true
             echo '```'
             echo "## 核心静态库"; echo '```'; cat /tmp/proto/core-artifact.txt 2>/dev/null || echo "(无)"; echo '```'
             echo "## geo 数据"; echo '```'; cat /tmp/proto/geo.txt 2>/dev/null || echo "(无)"; echo '```'

@@ -302,7 +302,7 @@ struct ImportView: View {
                             .frame(minHeight: 220)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Theme.border, lineWidth: 1)
+                                    .stroke(Theme.outlineVariant, lineWidth: 1)
                             )
                     case .file:
                         Text("从「文件」里选一份 .yaml / .yml 配置导入。")
