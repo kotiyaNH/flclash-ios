@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:fl_clash/common/recipe.dart';
@@ -11,9 +10,6 @@ import 'package:yaml/yaml.dart';
 import 'api/core_api.dart';
 import 'api/dto.dart';
 import 'api/errors.dart';
-import 'api/event_dto.dart';
-import 'api/mesh_dto.dart';
-import 'api/mitm_query_dto.dart';
 import 'backend.dart';
 import 'desktop/model.dart';
 
@@ -30,7 +26,7 @@ class IosCoreBackend extends CoreBackend {
   IosCoreBackend._();
 
   @override
-  late final CoreApi api = _IosCoreApi(this);
+  late final CoreApi api = _IosCoreApi();
 
   int _revision = 0;
   @override
@@ -82,8 +78,7 @@ class IosTunnelSettings {
 }
 
 class _IosCoreApi implements CoreApi {
-  _IosCoreApi(this._backend);
-  final IosCoreBackend _backend;
+  _IosCoreApi();
 
   String _yaml = '';
   String _name = 'FlClash';
@@ -99,7 +94,6 @@ class _IosCoreApi implements CoreApi {
   int _usageBaseDown = 0;
   int _usagePendingId = 0;
   UsageBatch _usagePending = const UsageBatch();
-  bool _usageRecording = false;
 
   Future<Map<String, Object?>> _cmd(
     String cmd, [
@@ -271,7 +265,6 @@ class _IosCoreApi implements CoreApi {
     _seq++;
     if (patch.mode != null) {
       _mode = patch.mode!;
-      if (_running) await _cmdOrNull('mode');
       if (_running) {
         try {
           await _cmd('mode', {'mode': _mode});
@@ -524,7 +517,6 @@ class _IosCoreApi implements CoreApi {
 
   @override
   Future<UsageBatch> takeUsage() async {
-    _usageRecording = true;
     if (_usagePending.id != 0) return _usagePending;
     final map = await _cmdOrNull('traffic');
     if (map == null) return const UsageBatch();
@@ -568,7 +560,6 @@ class _IosCoreApi implements CoreApi {
 
   @override
   Future<void> stopUsage() async {
-    _usageRecording = false;
   }
 
   @override
@@ -619,7 +610,6 @@ class _IosCoreApi implements CoreApi {
       await _cmdOrNull('closeAllConnections');
     } else {
       for (final id in ids) {
-        await _cmdOrNull('closeConnection');
         try {
           await _cmd('closeConnection', {'id': id});
         } catch (_) {}

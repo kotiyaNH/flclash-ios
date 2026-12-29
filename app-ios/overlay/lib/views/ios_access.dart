@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'package:fl_clash/core/ios_backend.dart';
 import 'package:flutter/material.dart' as m;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -24,11 +25,12 @@ class _IosAccessViewState extends m.State<IosAccessView> {
   @override
   void initState() {
     super.initState();
-    _load();
+    unawaited(_load());
   }
 
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
     setState(() {
       _routes.text = prefs.getString(IosTunnelSettings.excludedRoutesKey) ?? '';
       _domains.text =
@@ -95,7 +97,7 @@ class _IosAccessViewState extends m.State<IosAccessView> {
                 ),
                 const m.SizedBox(height: 16),
                 m.DropdownButtonFormField<String>(
-                  value: _dnsMode,
+                  initialValue: _dnsMode,
                   decoration: const m.InputDecoration(
                     labelText: 'DNS 模式',
                     border: m.OutlineInputBorder(),
@@ -118,7 +120,7 @@ class _IosAccessViewState extends m.State<IosAccessView> {
                 ),
                 const m.SizedBox(height: 16),
                 m.DropdownButtonFormField<int>(
-                  value: _mtu,
+                  initialValue: _mtu,
                   decoration: const m.InputDecoration(
                     labelText: 'MTU',
                     border: m.OutlineInputBorder(),
