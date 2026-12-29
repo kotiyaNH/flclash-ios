@@ -172,20 +172,45 @@ jobs:
         if: steps.flutter.outcome == 'success'
         continue-on-error: true
         run: |
-          set -o pipefail
+          set -euo pipefail
           cd /tmp/flclash
           flutter --version | tee /tmp/appios/flutter.txt
-          flutter create --platforms=ios --org com.lalve --project-name fl_clash . 2>&1 | tail -5
-          # overlay 的 Runner 文件在 create 后再覆盖一次（create 会生成默认 AppDelegate）
+          flutter create --platforms=ios --org com.lalve --project-name fl_clash . 2>&1 | tee /tmp/appios/flutter-create.log | tail -5
           cp "$GITHUB_WORKSPACE/app-ios/overlay/ios/Runner/AppDelegate.swift" ios/Runner/AppDelegate.swift
-          # Bundle ID 与部署目标定版
-          sed -i '' 's/PRODUCT_BUNDLE_IDENTIFIER = [^;]*/PRODUCT_BUNDLE_IDENTIFIER = com.lalve.livecontainer/g' ios/Runner.xcodeproj/project.pbxproj
+          ls ios/Runner/SceneDelegate.swift 2>/dev/null && echo "⚠️ 模板含 SceneDelegate，window 通道注册需复核" || true
+          perl -i -pe 's/PRODUCT_BUNDLE_IDENTIFIER = (?![^;]*RunnerTests)[^;]+;/PRODUCT_BUNDLE_IDENTIFIER = com.lalve.livecontainer;/g' ios/Runner.xcodeproj/project.pbxproj
           sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*/IPHONEOS_DEPLOYMENT_TARGET = 17.0/g' ios/Runner.xcodeproj/project.pbxproj
-          grep -m2 PRODUCT_BUNDLE_IDENTIFIER ios/Runner.xcodeproj/project.pbxproj
+          grep PRODUCT_BUNDLE_IDENTIFIER ios/Runner.xcodeproj/project.pbxproj
           flutter pub get 2>&1 | tee /tmp/appios/pubget.log | tail -20
           flutter analyze --no-fatal-infos lib/core/ios_backend.dart lib/views/ios_access.dart 2>&1 | tee /tmp/appios/analyze.log | tail -30 || true
-          flutter build ios --release --no-codesign 2>&1 | tee /tmp/appios/flutter-build.log | tail -40
-          test -d build/ios/iphoneos/Runner.app
+          flutter build ios --release --config-only --no-codesign 2>&1 | tee /tmp/appios/flutter-config.log | tail -20
+          grep -E 'FLUTTER_BUILD_MODE|FLUTTER_TARGET' ios/Flutter/Generated.xcconfig || true
+          ls ios/Runner/GeneratedPluginRegistrant.* 2>/dev/null || true
+          if [ -f ios/Podfile ]; then
+            sed -i '' -e "s/^#* *platform :ios.*/platform :ios, '17.0'/" ios/Podfile
+            grep -m1 "platform :ios" ios/Podfile
+            command -v pod >/dev/null || brew install cocoapods
+            (cd ios && pod install 2>&1 | tee /tmp/appios/pod.log | tail -20)
+          else
+            echo "无 Podfile：SwiftPM 集成，跳过 pod install"
+          fi
+          rm -rf /tmp/flclash-derived
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath /tmp/flclash-derived \
+            CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" PROVISIONING_PROFILE_SPECIFIER="" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            build 2>&1 | tee /tmp/appios/flutter-build.log | tail -40
+          APP_SRC=/tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app
+          test -d "$APP_SRC"
+          rm -rf build/ios/iphoneos/Runner.app
+          mkdir -p build/ios/iphoneos
+          cp -R "$APP_SRC" build/ios/iphoneos/Runner.app
+          test -d build/ios/iphoneos/Runner.app/Frameworks/App.framework
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' build/ios/iphoneos/Runner.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' build/ios/iphoneos/Runner.app/Info.plist
 
       # ---- 组装 IPA ----
       - name: 嵌入 appex 并打包 IPA
@@ -287,12 +312,12 @@ jobs:
             echo "## overlay"; echo '```'; cat /tmp/appios/overlay.txt 2>/dev/null || echo "(无)"; echo '```'
             echo "## upstream 日志尾部（最后 80 行）"; echo '```'; tail -80 /tmp/appios/upstream.log 2>/dev/null || echo "(无)"; echo '```'
             echo "## 验包"; echo '```'; cat /tmp/appios/verify.txt 2>/dev/null || echo "(未验包)"; echo '```'
-            for p in core tunnel pubget analyze flutter-build; do
+            for p in core tunnel flutter-create pubget analyze flutter-config pod flutter-build; do
               if [ -f /tmp/appios/$p.log ]; then
                 echo "## $p 日志尾部（最后 80 行）"; echo '```'
                 tail -80 /tmp/appios/$p.log; echo '```'
                 echo "## $p error 摘录"; echo '```'
-                grep -E 'error:|Error:|FAILED|fatal error|Undefined symbols' /tmp/appios/$p.log | head -40 || true
+                grep -E 'error:|Error:|error •|FAILED|fatal error|Undefined symbols|Development Team|Could not|No such module'  /tmp/appios/$p.log | head -40 || true
                 echo '```'
               fi
             done
