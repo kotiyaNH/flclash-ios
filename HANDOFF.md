@@ -1,5 +1,12 @@
 # HANDOFF
 
+## 2026-12-30 持续迭代第二批（待真机复验）
+- Dart：applyConfig 真 compose（recipe.patch 全 op/condition、outbound 引用解析、file provider 内联、script 明说不支持不静默丢、失败回滚）；分享链接 decode/encode/convert（ss/vmess/vless/trojan/hy2/anytls 等）；start/stop/apply/patch/select 串行化；patch settings/mode 回读 confirmed 不符抛错回滚。
+- 原生：NE start 等真 connected、stop 等真 disconnected（超时/失败附 lastDisconnectError，stop 返回 map）；启停串行；本地网络权限真探针、openAppSettings 真跳；link 通道 + iOS 深链走 androidLinks。
+- Info.plist/图标：apply_overlay --ios-plist-icon 写相机/相册/本地网络/定位键、clash/clashmeta/flclash scheme、合成不透明 AppIcon；workflow txt 调用并验包断言（需浏览器整文件替换才生效）。
+- 隧道：excludedDomains 注入形态/去重/IDN punycode、fake-ip-filter 并入 lan+排除域、system:// 死循环上游移除、dnsMode off 缺失警告、excludedRoutes 整段重叠保护；免责声明拒绝 iOS 循环重问不僵尸。
+- 验证：selfcheck 25/0/3；隧道纯函数 harness 40+ 过；plist/图标沙盒实跑；Dart/Swift 未本地编译，CI 首编为准。
+
 ## 2026-12-30 持续迭代审计修复（待真机复验）
 - Dart：apply 缺文件抛错、preview 坏订阅拒绝、_running 校准、patch 设置缓存/错误上抛、general 回读缓存、select 成功后落表、delay 缺失 -2、用量重置快照/总量回退处理、close 空列表不再关全部、连接强转安全、日志去重有界且只取一路、命令 15s 超时。
 - Tunnel：KVC fd 须 >2 且扫描验证为 utun；worker 自动回 2。

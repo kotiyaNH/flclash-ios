@@ -16,10 +16,13 @@ import os
 ///   与 handleAppMessage 的 settings 命令同口径)、性能/排除项（顶层优先，
 ///   settings 同名键兜底）：mtu(Int 1280|1400|1500，默认 1400)、
 ///   workerThreads(Int 0=自动按核数封顶 4，1–4 显式)、
-///   excludedRoutes([String] CIDR，NE 路由排除)、
-///   excludedDomains([String] 域名，注入 DOMAIN-SUFFIX,…,DIRECT 规则)、
+///   excludedRoutes([String] CIDR，NE 路由排除，与隧道/fake-ip 段
+///   重叠的条目跳过)、
+///   excludedDomains([String] 域名，清洗大小写/通配前缀/URL/IDN 后
+///   注入 DOMAIN-SUFFIX,…,DIRECT 规则置于 rules 最前，fake-ip 时
+///   并入 fake-ip-filter 拿真实 IP；global/direct 模式不生效并警告)、
 ///   dnsMode(String fake-ip|redir-host|off，默认 fake-ip；off=不覆盖
-///   订阅 dns 配置，不是关 DNS，劫持照常)。
+///   订阅 dns 配置，不是关 DNS，劫持照常，订阅 dns 缺失/关闭时警告)。
 ///   settings 内可带 logLevel(默认 warning)/sniffing(默认 false)。
 ///   mtu/workerThreads/excluded* 只在启动时生效，改后须重启隧道。
 ///   startTunnel options 同键兜底（selectedProxies/settings 需 plist 类型）。
@@ -294,7 +297,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let workerResult = Self.resolveWorkerThreads(
             configValue("workerThreads") ?? startupSettings["workerThreads"])
         let routesResult = Self.parseExcludedRoutes(
-            configValue("excludedRoutes") ?? startupSettings["excludedRoutes"])
+            configValue("excludedRoutes") ?? startupSettings["excludedRoutes"],
+            yaml: yaml)
         let domainsResult = Self.parseExcludedDomains(
             configValue("excludedDomains") ?? startupSettings["excludedDomains"])
         let dnsModeResult = Self.resolveDNSMode(
@@ -347,27 +351,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 只决定 DNS 问谁，改它会让这些域名走物理 DNS（泄漏+丢 fake-ip
         // 映射）且流量仍进隧道按 IP 规则走，达不到排除目的；DIRECT 规则
         // 保留 fake-ip 映射、核心直连拨号，代价是流量仍过一遍核心。
-        // 注入在清洗前做，aggressive 降级重清洗时规则不丢。
-        var effectiveYAML = yaml
+        // 注入在清洗前做，aggressive 降级重清洗时规则不丢。rules/dns
+        // 顶层段重复先去重留最后一段，否则注入/改写落在被覆盖的那段上。
+        let deduped = Self.dedupeTopLevelSections(yaml: yaml, keys: ["rules", "dns"])
+        var effectiveYAML = deduped.yaml
+        if let note = deduped.note { addWarning(note) }
         if !domainsResult.domains.isEmpty {
             let injected = Self.injectExcludedDomainRules(
-                yaml: yaml, domains: domainsResult.domains)
+                yaml: effectiveYAML, domains: domainsResult.domains)
             effectiveYAML = injected.yaml
-            if let note = injected.note { appendStartupLine(note) }
+            if let note = injected.note {
+                if note.contains("未注入") {
+                    addWarning(note)
+                } else {
+                    appendStartupLine(note)
+                }
+            }
+            // global/direct 模式不求值 rules，排除域名注入了也不生效，
+            // 明说而不是让用户以为已排除（切回 rule 模式即生效）。
+            let effectiveMode = startupMode ?? Self.modeFromYAML(yaml)
+            if let effectiveMode, effectiveMode != "rule" {
+                addWarning("当前为 \(effectiveMode) 模式，规则不求值，"
+                    + "excludedDomains 的 \(domainsResult.domains.count) 条"
+                    + "排除暂不生效，切回 rule 模式后生效")
+            }
         }
         // DNS 防泄漏改写（fake-ip/redir-host 时）：补齐/纠正 dns 段——
         // enable/enhanced-mode 定版、respect-rules 让远程 nameserver 解析
         // 跟规则走代理、direct-nameserver 分流国内、proxy-server/default
-        // 只补缺失；nameserver/nameserver-policy/fake-ip-filter 等订阅已有
-        // 配置一律保留不覆盖。注入字段若被核心拒绝，aggressive 降级用
-        // 改写前的 fallbackYAML 重试，不整份落空配置。
+        // 补缺失/空列表、移除 system/dhcp/回环等隧道内不可用上游、
+        // fake-ip-filter 并入 lan/local/排除域名（whitelist/rule 模式
+        // 除外）；nameserver/nameserver-policy 等订阅已有配置保留不覆盖。
+        // 注入字段若被核心拒绝，aggressive 降级用改写前的 fallbackYAML
+        // 重试，不整份落空配置。
         let fallbackYAML = effectiveYAML
         if dnsModeResult.mode != "off" {
             let rewritten = Self.applyDNSMode(
                 yaml: effectiveYAML, mode: dnsModeResult.mode,
-                ipv6Setting: Self.boolValue(startupSettings["ipv6"]))
+                ipv6Setting: Self.boolValue(startupSettings["ipv6"]),
+                excludedDomains: domainsResult.domains)
             effectiveYAML = rewritten.yaml
-            appendStartupLine(rewritten.note)
+            if rewritten.note.contains("未做") {
+                addWarning(rewritten.note)
+            } else {
+                appendStartupLine(rewritten.note)
+            }
         } else {
             appendStartupLine("DNS 模式 off：不覆盖订阅 dns 配置（劫持照常，"
                 + "enhanced-mode/上游以订阅为准）")
@@ -391,6 +419,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             + (dnsMode == "fake-ip"
                ? "，劫持本地即答，真实解析延后到连接时按规则走代理，不泄漏到物理 DNS"
                : "，非 fake-ip 时 DNS 要等上游解析，首包延迟偏高"))
+        // NE 的 DNS 已指向隧道核心：订阅 dns 缺失/关闭时（多见于 dnsMode
+        // off + 订阅没配 dns，或改写未做）查询无处可答，不是延迟问题而是
+        // 可能全网解析失败，必须进 warnings 让主 App 看得见。
+        if dnsMode == "missing" || dnsMode == "disabled" {
+            addWarning("订阅 dns \(dnsMode == "missing" ? "段缺失" : "已关闭")"
+                + "，但系统 DNS 已指向隧道核心，域名解析可能全部失败；"
+                + "把 DNS 模式切到 fake-ip/redir-host 可自动补齐，"
+                + "off 模式只适合订阅自带可用 dns 的情况")
+        }
         appendStartupLine("配置清洗（一级）：\(sanitized.report.summary)")
         appendStartupLine(sanitized.report.diagnosticText)
         if sanitized.report.skippedCount > 0 {
@@ -2702,49 +2739,154 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return (items, invalid > 0 ? "\(key) 有 \(invalid) 条非字符串，已跳过" : nil)
     }
 
+    /// 顶层键行识别（行首无缩进，键可带引号，冒号后须为空格或行尾）。
+    /// 与 ConfigSanitizer.topLevelKey 同口径：注入/改写若只认裸 `rules:`，
+    /// 引号键订阅会新建第二个同名段，核心取舍未知、订阅规则可能整段丢失。
+    private static func topLevelKeyLine(
+        _ line: String
+    ) -> (key: String, rest: String)? {
+        guard let first = line.first, first != " ", first != "\t",
+              first != "#", first != "-" else { return nil }
+        var key = ""
+        var cursor = line.startIndex
+        if first == "\"" || first == "'" {
+            cursor = line.index(after: cursor)
+            var found = false
+            while cursor < line.endIndex {
+                if line[cursor] == first {
+                    found = true
+                    cursor = line.index(after: cursor)
+                    break
+                }
+                key.append(line[cursor])
+                cursor = line.index(after: cursor)
+            }
+            guard found, !key.isEmpty else { return nil }
+        } else {
+            while cursor < line.endIndex {
+                let char = line[cursor]
+                guard char.isASCII,
+                      char.isLetter || char.isNumber || char == "-" || char == "_"
+                else { break }
+                key.append(char)
+                cursor = line.index(after: cursor)
+            }
+            guard !key.isEmpty else { return nil }
+        }
+        guard cursor < line.endIndex, line[cursor] == ":" else { return nil }
+        let after = line.index(after: cursor)
+        if after < line.endIndex {
+            let next = line[after]
+            guard next == " " || next == "\t" else { return nil }
+        }
+        let rest = after < line.endIndex
+            ? String(line[after...]).trimmingCharacters(in: .whitespaces)
+            : ""
+        return (key, rest)
+    }
+
+    /// 顶层段范围终点（下一个顶层键或文档标记之前）。
+    private static func topLevelSectionEnd(lines: [String], start: Int) -> Int {
+        var index = start + 1
+        while index < lines.count {
+            let line = lines[index]
+            if line == "..." || line == "---" { return index }
+            if topLevelKeyLine(line) != nil { return index }
+            index += 1
+        }
+        return lines.count
+    }
+
+    /// rules/dns 顶层段重复时只保留最后一段（多数 YAML 解析器后写覆盖，
+    /// 严格解析器直接整份报错）。不先去重，注入/改写落在第一段上会被
+    /// 第二段覆盖，日志却报成功——排除与 DNS 改写静默失效。
+    private static func dedupeTopLevelSections(
+        yaml: String, keys: Set<String>
+    ) -> (yaml: String, note: String?) {
+        let lines = yaml.components(separatedBy: "\n")
+        var starts: [(key: String, start: Int, end: Int)] = []
+        for index in lines.indices {
+            if let parsed = topLevelKeyLine(lines[index]), keys.contains(parsed.key) {
+                starts.append((parsed.key, index,
+                               topLevelSectionEnd(lines: lines, start: index)))
+            }
+        }
+        var removeRanges: [Range<Int>] = []
+        var removedKeys: [String] = []
+        for key in keys {
+            let sections = starts.filter { $0.key == key }
+            guard sections.count > 1 else { continue }
+            removedKeys.append("\(key)×\(sections.count - 1)")
+            for section in sections.dropLast() {
+                removeRanges.append(section.start..<section.end)
+            }
+        }
+        guard !removeRanges.isEmpty else { return (yaml, nil) }
+        var kept = lines
+        for range in removeRanges.sorted(by: { $0.lowerBound > $1.lowerBound }) {
+            kept.removeSubrange(range)
+        }
+        return (kept.joined(separator: "\n"),
+                "订阅顶层段重复，已只保留最后一段：\(removedKeys.sorted().joined(separator: "、"))")
+    }
+
+    /// 标量值清洗：去行尾注释与引号、小写化（enable/enhanced-mode 等）。
+    private static func yamlScalarText(_ raw: String) -> String {
+        var text = raw
+        if let hash = text.range(of: " #") {
+            text = String(text[..<hash.lowerBound])
+        }
+        return text.trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            .lowercased()
+    }
+
     /// excludedRoutes 解析：CIDR（裸 IP 按主机路由），规范化为网络地址。
-    /// 非法、超上限、覆盖隧道地址/DNS/fake-ip 段的条目跳过并汇总诊断——
-    /// 把 172.19.0.0/30 或 fake-ip 段排除会让隧道/DNS 自己绕出去，必须拦。
+    /// 非法、超上限、与隧道地址/DNS/fake-ip 段重叠的条目跳过并汇总诊断——
+    /// 把 fake-ip 段任意一部分排除都会让那部分假 IP 绕过隧道直连假地址，
+    /// 必须按整段重叠拦，不能只查段内某个地址。订阅自带 fake-ip-range
+    /// （如 28.0.0.0/8）同样保护。
     private static func parseExcludedRoutes(
-        _ raw: Any?
+        _ raw: Any?, yaml: String
     ) -> (routes: [ExcludedRoute], note: String?) {
         let listed = stringList(raw, key: "excludedRoutes")
         var notes: [String] = []
         if let note = listed.note { notes.append(note) }
-        let protected: [(label: String, bytes: [UInt8], isIPv6: Bool)] = [
-            ("隧道 IPv4 地址", [172, 19, 0, 1], false),
-            ("隧道 IPv4 DNS", [172, 19, 0, 2], false),
-            ("fake-ip 段", [198, 18, 0, 1], false),
-        ] + ["fdfe:dcba:9876::1", "fdfe:dcba:9876::2"].compactMap { text in
-            parseCIDR(text + "/128").map {
-                (label: "隧道 IPv6 地址/DNS", bytes: $0.bytes, isIPv6: true)
+        var protected: [(label: String, route: ExcludedRoute)] = []
+        for (label, cidr) in [("隧道 IPv4 段", "172.19.0.0/30"),
+                              ("fake-ip 段", "198.18.0.0/16"),
+                              ("隧道 IPv6 段", "fdfe:dcba:9876::/126")] {
+            if let route = parseCIDR(cidr) {
+                protected.append((label, route))
             }
+        }
+        for scanned in scannedFakeIPRanges(yaml: yaml) {
+            protected.append(scanned)
         }
         var routes: [ExcludedRoute] = []
         var skipped: [String] = []
         for item in listed.items {
             let text = item.trimmingCharacters(in: .whitespaces)
             if text.isEmpty { continue }
-            guard routes.count < TunnelNet.maxExcludedEntries else {
-                skipped.append("\(text)（超 \(TunnelNet.maxExcludedEntries) 条上限）")
-                continue
-            }
             guard let route = parseCIDR(text) else {
                 skipped.append("\(text)（不是合法 CIDR）")
                 continue
             }
-            if let hit = protected.first(where: {
-                $0.isIPv6 == route.isIPv6 && routeContains(route, bytes: $0.bytes)
-            }) {
-                skipped.append("\(text)（覆盖\(hit.label)，排除会断隧道/DNS）")
+            if let hit = protected.first(where: { routesOverlap(route, $0.route) }) {
+                skipped.append("\(text)（与\(hit.label)重叠，排除会断隧道/DNS）")
                 continue
             }
-            if !routes.contains(where: {
+            if routes.contains(where: {
                 $0.isIPv6 == route.isIPv6 && $0.bytes == route.bytes
                     && $0.prefixLength == route.prefixLength
             }) {
-                routes.append(route)
+                continue
             }
+            guard routes.count < TunnelNet.maxExcludedEntries else {
+                skipped.append("\(text)（超 \(TunnelNet.maxExcludedEntries) 条上限）")
+                continue
+            }
+            routes.append(route)
         }
         if !skipped.isEmpty {
             notes.append("excludedRoutes 跳过 \(skipped.count) 条："
@@ -2754,8 +2896,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return (routes, notes.isEmpty ? nil : notes.joined(separator: "；"))
     }
 
-    /// excludedDomains 解析：纯域名（可带 *. 前缀，剥掉），语义为后缀
-    /// 匹配（含子域名）。IP 不收（走 excludedRoutes），非法条目跳过记诊断。
+    /// 扫描订阅 dns 的 fake-ip-range/range6（块/flow 两种写法）。
+    private static func scannedFakeIPRanges(
+        yaml: String
+    ) -> [(label: String, route: ExcludedRoute)] {
+        var result: [(label: String, route: ExcludedRoute)] = []
+        for line in yaml.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            for key in ["fake-ip-range6", "fake-ip-range"]
+            where trimmed.hasPrefix(key + ":") {
+                let value = yamlScalarText(String(trimmed.dropFirst(key.count + 1)))
+                if let route = parseCIDR(value) {
+                    result.append(("订阅 \(key) 段", route))
+                }
+            }
+            if trimmed.hasPrefix("dns:") || trimmed.hasPrefix("\"dns\":")
+                || trimmed.hasPrefix("'dns':") {
+                for key in ["fake-ip-range6", "fake-ip-range"] {
+                    if let value = flowValue(in: trimmed, key: key),
+                       let route = parseCIDR(value) {
+                        result.append(("订阅 \(key) 段", route))
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private static func routesOverlap(_ a: ExcludedRoute, _ b: ExcludedRoute) -> Bool {
+        guard a.isIPv6 == b.isIPv6, a.bytes.count == b.bytes.count else {
+            return false
+        }
+        let prefix = min(a.prefixLength, b.prefixLength)
+        return maskedBytes(a.bytes, prefixLength: prefix)
+            == maskedBytes(b.bytes, prefixLength: prefix)
+    }
+
+    /// excludedDomains 解析：语义为后缀匹配（含子域名），注入 DIRECT 规则。
+    /// 基本清洗：大小写归一、全角句号作分隔符、URL/主机:端口/路径只取主机、
+    /// *. 与 +. 通配前缀剥掉（后缀语义已含子域）、IDN 转 punycode（核心与
+    /// DNS 里见到的是 xn-- 形态，原文注入永远匹配不上）。IP 不收（走
+    /// excludedRoutes）；下划线/中间通配等核心可能整份拒收的形态跳过记
+    /// 诊断，不让一条坏域名拖垮整份配置。被父域覆盖的子域去冗余。
     private static func parseExcludedDomains(
         _ raw: Any?
     ) -> (domains: [String], note: String?) {
@@ -2764,28 +2946,37 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let note = listed.note { notes.append(note) }
         var domains: [String] = []
         var skipped: [String] = []
+        var cleanedCount = 0
         for item in listed.items {
-            var text = item.trimmingCharacters(in: .whitespaces).lowercased()
-            if text.hasPrefix("*.") { text = String(text.dropFirst(2)) }
-            text = text.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            if text.isEmpty { continue }
+            let original = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            if original.isEmpty { continue }
+            let normalized = normalizeExcludedDomain(original)
+            guard let domain = normalized.domain else {
+                skipped.append("\(item)（\(normalized.reason ?? "不是合法域名")）")
+                continue
+            }
+            if domain != original { cleanedCount += 1 }
+            if domains.contains(domain) { continue }
             guard domains.count < TunnelNet.maxExcludedEntries else {
                 skipped.append("\(item)（超 \(TunnelNet.maxExcludedEntries) 条上限）")
                 continue
             }
-            let labels = text.split(separator: ".", omittingEmptySubsequences: false)
-            let valid = text.count <= 253 && !labels.isEmpty && labels.allSatisfy { label in
-                !label.isEmpty && label.count <= 63
-                    && !label.hasPrefix("-") && !label.hasSuffix("-")
-                    && label.allSatisfy {
-                        $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-")
-                    }
-            } && !labels.allSatisfy { $0.allSatisfy { $0.isNumber } }
-            guard valid else {
-                skipped.append("\(item)（不是合法域名，IP 请用 excludedRoutes）")
-                continue
+            domains.append(domain)
+        }
+        // 父域已覆盖子域（DOMAIN-SUFFIX 含子域），子域条目纯属膨胀。
+        let beforePrune = domains.count
+        domains = domains.filter { domain in
+            !domains.contains { other in
+                other != domain && domain.hasSuffix("." + other)
             }
-            if !domains.contains(text) { domains.append(text) }
+        }
+        if cleanedCount > 0 {
+            notes.append("excludedDomains 已清洗 \(cleanedCount) 条"
+                + "（大小写/通配前缀/URL 取主机/IDN 转 punycode）")
+        }
+        if domains.count < beforePrune {
+            notes.append("excludedDomains 去掉被父域覆盖的冗余条目 "
+                + "\(beforePrune - domains.count) 条")
         }
         if !skipped.isEmpty {
             notes.append("excludedDomains 跳过 \(skipped.count) 条："
@@ -2793,6 +2984,143 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 + (skipped.count > 3 ? "；其余略" : ""))
         }
         return (domains, notes.isEmpty ? nil : notes.joined(separator: "；"))
+    }
+
+    private static func normalizeExcludedDomain(
+        _ original: String
+    ) -> (domain: String?, reason: String?) {
+        var text = original
+        for separator in ["。", "．", "｡"] {
+            text = text.replacingOccurrences(of: separator, with: ".")
+        }
+        if let scheme = text.range(of: "://") {
+            text = String(text[scheme.upperBound...])
+        }
+        if text.hasPrefix("//") { text = String(text.dropFirst(2)) }
+        if let at = text.lastIndex(of: "@") {
+            text = String(text[text.index(after: at)...])
+        }
+        if text.hasPrefix("[") {
+            return (nil, "IP 请用 excludedRoutes")
+        }
+        if let cut = text.firstIndex(where: { "/?#".contains($0) }) {
+            text = String(text[..<cut])
+        }
+        if let colon = text.firstIndex(of: ":") {
+            text = String(text[..<colon])
+        }
+        text = text.lowercased().precomposedStringWithCanonicalMapping
+        var stripping = true
+        while stripping {
+            if text.hasPrefix("*.") || text.hasPrefix("+.") {
+                text = String(text.dropFirst(2))
+            } else if text.hasPrefix(".") {
+                text = String(text.dropFirst())
+            } else {
+                stripping = false
+            }
+        }
+        while text.hasSuffix(".") { text = String(text.dropLast()) }
+        if text.isEmpty { return (nil, "域名为空") }
+        if text.contains("*") || text.contains("+") {
+            return (nil, "通配只支持 *. / +. 前缀")
+        }
+        if text.contains("_") {
+            return (nil, "含下划线，核心规则校验可能整份拒收，未注入")
+        }
+        var labels: [String] = []
+        for rawLabel in text.split(separator: ".", omittingEmptySubsequences: false) {
+            let label = String(rawLabel)
+            if label.isEmpty { return (nil, "域名有空标签") }
+            if label.allSatisfy({ $0.isASCII }) {
+                let valid = label.count <= 63
+                    && !label.hasPrefix("-") && !label.hasSuffix("-")
+                    && label.allSatisfy {
+                        $0.isLowercase || $0.isNumber || $0 == "-"
+                    }
+                guard valid else { return (nil, "不是合法域名") }
+                labels.append(label)
+            } else {
+                // IDN：只收字母/数字/连字符组成的标签，其余（表情、空格、
+                // 标点）转 punycode 也匹配不上真实 DNS 名，直接跳过。
+                let allowed = CharacterSet.alphanumerics
+                    .union(CharacterSet(charactersIn: "-"))
+                guard !label.hasPrefix("-"), !label.hasSuffix("-"),
+                      label.unicodeScalars.allSatisfy({ allowed.contains($0) }),
+                      let encoded = punycodeEncode(label) else {
+                    return (nil, "IDN 标签不合法")
+                }
+                let puny = "xn--" + encoded
+                guard puny.count <= 63 else { return (nil, "IDN 标签过长") }
+                labels.append(puny)
+            }
+        }
+        let domain = labels.joined(separator: ".")
+        guard domain.count <= 253 else { return (nil, "域名过长") }
+        if labels.allSatisfy({ $0.allSatisfy { $0.isNumber } }) {
+            return (nil, "IP 请用 excludedRoutes")
+        }
+        return (domain, nil)
+    }
+
+    /// RFC 3492 punycode 编码（单个 IDN 标签，不含 xn-- 前缀）。
+    private static func punycodeEncode(_ label: String) -> String? {
+        let scalars = label.unicodeScalars.map { $0.value }
+        var output: [Character] = scalars.filter { $0 < 0x80 }.map {
+            Character(UnicodeScalar($0)!)
+        }
+        let basicCount = output.count
+        if basicCount > 0 { output.append("-") }
+        func digit(_ value: UInt32) -> Character {
+            value < 26
+                ? Character(UnicodeScalar(97 + value)!)
+                : Character(UnicodeScalar(48 + value - 26)!)
+        }
+        func adapt(_ deltaIn: UInt32, _ numPoints: UInt32, _ first: Bool) -> UInt32 {
+            var delta = first ? deltaIn / 700 : deltaIn / 2
+            delta += delta / numPoints
+            var k: UInt32 = 0
+            while delta > 455 {
+                delta /= 35
+                k += 36
+            }
+            return k + 36 * delta / (delta + 38)
+        }
+        var n: UInt32 = 128
+        var delta: UInt32 = 0
+        var bias: UInt32 = 72
+        var handled = basicCount
+        while handled < scalars.count {
+            guard let minimum = scalars.filter({ $0 >= n }).min() else {
+                return nil
+            }
+            delta += (minimum - n) * UInt32(handled + 1)
+            n = minimum
+            for scalar in scalars {
+                if scalar < n {
+                    delta += 1
+                } else if scalar == n {
+                    var q = delta
+                    var k: UInt32 = 36
+                    while true {
+                        let t: UInt32 = k <= bias ? 1
+                            : (k >= bias + 26 ? 26 : k - bias)
+                        if q < t { break }
+                        output.append(digit(t + (q - t) % (36 - t)))
+                        q = (q - t) / (36 - t)
+                        k += 36
+                    }
+                    output.append(digit(q))
+                    bias = adapt(delta, UInt32(handled + 1),
+                                 handled == basicCount)
+                    delta = 0
+                    handled += 1
+                }
+            }
+            delta += 1
+            n += 1
+        }
+        return String(output)
     }
 
     /// CIDR 解析与规范化（主机位清零）。裸 IP 按 /32 或 /128。
@@ -2858,43 +3186,60 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private static func routeContains(_ route: ExcludedRoute, bytes: [UInt8]) -> Bool {
-        guard route.bytes.count == bytes.count else { return false }
-        return maskedBytes(bytes, prefixLength: route.prefixLength) == route.bytes
-    }
-
     private static func ipv4SubnetMask(prefixLength: Int) -> String {
         maskedBytes([255, 255, 255, 255], prefixLength: prefixLength)
             .map { String($0) }.joined(separator: ".")
     }
 
-    /// 把排除域名注入为 rules 最前的 DOMAIN-SUFFIX,…,DIRECT。
-    /// 块风格 rules: 后插入行；flow 风格 rules: […] 在括号内前置带引号
-    /// 条目（规则内含逗号，flow 里必须引号）；无 rules 段则文末新建。
-    /// rules 值是无法识别的标量时不注入并记诊断，不冒险改坏 YAML。
+    /// 把排除域名注入为 rules 最前的 DOMAIN-SUFFIX,…,DIRECT（先于订阅
+    /// 规则命中，连订阅里同域名的 REJECT/代理规则也盖过——这正是「排除」
+    /// 语义；global/direct 模式规则不求值，调用方另行警告）。
+    /// 块风格（含 rules: # 注释 / &anchor / 条目与键同缩进）后插入行，
+    /// 缩进跟随首条已有规则；flow 风格在括号内前置带引号条目（规则内含
+    /// 逗号，flow 里必须引号），空 flow 带注释也不拼坏；无 rules 段则
+    /// 文末新建。rules 是别名/标量时不注入并记诊断，不冒险改坏 YAML。
     private static func injectExcludedDomainRules(
         yaml: String, domains: [String]
     ) -> (yaml: String, note: String?) {
         let ruleTexts = domains.map { "DOMAIN-SUFFIX,\($0),DIRECT" }
         var lines = yaml.components(separatedBy: "\n")
         for index in lines.indices {
-            let line = lines[index]
-            guard line.hasPrefix("rules:") else { continue }
-            let rest = line.dropFirst("rules:".count)
-                .trimmingCharacters(in: .whitespaces)
-            if rest.isEmpty {
-                lines.insert(contentsOf: ruleTexts.map { "  - \($0)" },
+            guard let parsed = topLevelKeyLine(lines[index]),
+                  parsed.key == "rules" else { continue }
+            let rest = parsed.rest
+            let isBlock = rest.isEmpty || rest.hasPrefix("#")
+                || rest.hasPrefix("&") || rest.hasPrefix("!")
+            if isBlock {
+                // 条目缩进跟随首条已有规则：块序列可与键同缩进（- 在行首），
+                // 此时插入带缩进条目会拼出非法 YAML。
+                let end = topLevelSectionEnd(lines: lines, start: index)
+                var itemIndent = 2
+                for cursor in (index + 1)..<end {
+                    let line = lines[cursor]
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+                    if trimmed == "-" || trimmed.hasPrefix("- ") {
+                        itemIndent = line.prefix(while: { $0 == " " }).count
+                    }
+                    break
+                }
+                let pad = String(repeating: " ", count: itemIndent)
+                lines.insert(contentsOf: ruleTexts.map { "\(pad)- \($0)" },
                              at: index + 1)
                 return (lines.joined(separator: "\n"),
                         "excludedDomains 已注入 \(ruleTexts.count) 条 DIRECT 规则（rules 最前）")
             }
             if rest.hasPrefix("[") {
-                let inner = rest.dropFirst().trimmingCharacters(in: .whitespaces)
+                guard let bracket = lines[index].firstIndex(of: "[") else {
+                    break
+                }
+                let head = String(lines[index][...bracket])
+                let tail = String(lines[index][lines[index].index(after: bracket)...])
                 let quoted = ruleTexts.map { "'\($0)'" }.joined(separator: ", ")
-                if inner == "]" {
-                    lines[index] = "rules: [\(quoted)]"
+                if tail.trimmingCharacters(in: .whitespaces).hasPrefix("]") {
+                    lines[index] = head + quoted + tail
                 } else {
-                    lines[index] = "rules: [\(quoted), " + String(rest.dropFirst())
+                    lines[index] = head + quoted + ", " + tail
                 }
                 return (lines.joined(separator: "\n"),
                         "excludedDomains 已注入 \(ruleTexts.count) 条 DIRECT 规则（flow rules 最前）")
@@ -2915,64 +3260,111 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "excludedDomains 已注入 \(ruleTexts.count) 条 DIRECT 规则（新建 rules 段）")
     }
 
-    /// 扫描订阅 YAML 的 dns.enhanced-mode（块/flow 两种写法），只诊断不改写。
+    /// 扫描订阅 YAML 的 dns 状态：enhanced-mode 值 / "disabled"（enable
+    /// 关）/ "missing"（无 dns 段）/ nil（有段未声明）。只诊断不改写；
+    /// 重复键取最后出现（与解析器后写覆盖同口径）。
     private static func scanDNSEnhancedMode(_ yaml: String) -> String? {
-        var inDNS = false
-        var dnsDisabled = false
-        for line in yaml.components(separatedBy: "\n") {
-            if line.hasPrefix("dns:") {
-                inDNS = true
-                let rest = String(line.dropFirst("dns:".count))
-                if let mode = flowValue(in: rest, key: "enhanced-mode") {
-                    return mode
-                }
-                if flowValue(in: rest, key: "enable") == "false" {
-                    dnsDisabled = true
-                }
-                continue
+        let lines = yaml.components(separatedBy: "\n")
+        guard let dnsIndex = lines.indices.first(where: {
+            topLevelKeyLine(lines[$0])?.key == "dns"
+        }) else { return "missing" }
+        let rest = topLevelKeyLine(lines[dnsIndex])?.rest ?? ""
+        if rest.hasPrefix("{") {
+            let end = topLevelSectionEnd(lines: lines, start: dnsIndex)
+            let sectionText = lines[dnsIndex..<end].joined(separator: "\n")
+            if flowValue(in: sectionText, key: "enable") == "false" {
+                return "disabled"
             }
-            guard inDNS else { continue }
-            if let first = line.first, first != " ", first != "\t" {
-                break // 下一个顶层段，dns 段结束
-            }
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return flowValue(in: sectionText, key: "enhanced-mode")
+        }
+        let end = topLevelSectionEnd(lines: lines, start: dnsIndex)
+        var mode: String?
+        var disabled = false
+        for index in (dnsIndex + 1)..<end {
+            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("enhanced-mode:") {
-                let value = trimmed.dropFirst("enhanced-mode:".count)
-                    .split(separator: "#").first.map(String.init) ?? ""
-                let mode = value.trimmingCharacters(in: .whitespaces)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                    .lowercased()
-                return mode.isEmpty ? nil : mode
-            }
-            if trimmed.hasPrefix("enable:"),
-               trimmed.dropFirst("enable:".count)
-                   .trimmingCharacters(in: .whitespaces).lowercased() == "false" {
-                dnsDisabled = true
+                let value = yamlScalarText(
+                    String(trimmed.dropFirst("enhanced-mode:".count)))
+                mode = value.isEmpty ? nil : value
+            } else if trimmed.hasPrefix("enable:") {
+                disabled = yamlScalarText(
+                    String(trimmed.dropFirst("enable:".count))) == "false"
             }
         }
-        return dnsDisabled ? "disabled" : nil
+        return disabled ? "disabled" : mode
     }
 
     /// flow 映射里取 key 的标量值（dns: {enhanced-mode: fake-ip}）。
+    /// 词边界匹配，nameserver 不误命中 direct-nameserver 等。
     private static func flowValue(in text: String, key: String) -> String? {
-        guard let range = text.range(of: key + ":") else { return nil }
-        let tail = text[range.upperBound...]
-        let value = tail.split(whereSeparator: { $0 == "," || $0 == "}" })
-            .first.map(String.init) ?? ""
-        let cleaned = value.trimmingCharacters(in: .whitespaces)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            .lowercased()
+        let pattern = "(?<![A-Za-z-])" + NSRegularExpression.escapedPattern(for: key)
+            + "\\s*:\\s*([^,}\\]]+)"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        let cleaned = yamlScalarText(String(text[range]))
         return cleaned.isEmpty ? nil : cleaned
     }
 
     /// dnsMode 解析：fake-ip（默认）/ redir-host / off（不覆盖订阅）。
+    /// 带空白/大小写容错；非法回默认并记诊断，不因坏参数整隧道起不来。
     private static func resolveDNSMode(_ raw: Any?) -> (mode: String, note: String?) {
         guard let raw else { return ("fake-ip", nil) }
-        guard let text = raw as? String,
-              ["fake-ip", "redir-host", "off"].contains(text.lowercased()) else {
-            return ("fake-ip", "dnsMode 不合法，已回默认 fake-ip")
+        guard let text = raw as? String else {
+            return ("fake-ip", "dnsMode 不是字符串，已回默认 fake-ip")
         }
-        return (text.lowercased(), nil)
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard ["fake-ip", "redir-host", "off"].contains(normalized) else {
+            return ("fake-ip", "dnsMode 不合法（\(text)），已回默认 fake-ip")
+        }
+        return (normalized, nil)
+    }
+
+    /// 上游条目是否在 iOS 隧道内不可用：system:// 指向的系统 DNS 就是
+    /// 隧道 DNS 本身（NE 已下发 172.19.0.2），照用即自问自答死循环；
+    /// dhcp:// 在扩展沙盒里拿不到物理网络 DHCP；回环/隧道地址上没有
+    /// DNS 服务在听（dns.listen 已被清洗删除）。
+    private static func nameserverEntryIsUnusable(_ entry: String) -> Bool {
+        var host = entry.trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            .lowercased()
+        if host.hasPrefix("system://") || host.hasPrefix("dhcp://") {
+            return true
+        }
+        if let scheme = host.range(of: "://") {
+            host = String(host[scheme.upperBound...])
+        }
+        if let at = host.lastIndex(of: "@") {
+            host = String(host[host.index(after: at)...])
+        }
+        if host.hasPrefix("[") {
+            if let close = host.firstIndex(of: "]") {
+                host = String(host[host.index(after: host.startIndex)..<close])
+            }
+        } else {
+            if let cut = host.firstIndex(where: { "/?#:".contains($0) }) {
+                host = String(host[..<cut])
+            }
+        }
+        return ["127.0.0.1", "::1", "0.0.0.0", "localhost",
+                TunnelNet.ipv4DNS, TunnelNet.ipv6DNS,
+                TunnelNet.ipv4Address, TunnelNet.ipv6Address].contains(host)
+    }
+
+    /// fake-ip-range 是否可用：合法 CIDR 且不与隧道段重叠（重叠会让
+    /// 假 IP 与隧道地址/DNS 撞车）。订阅的 28.0.0.0/8 等非默认段保留。
+    private static func fakeIPRangeIsUsable(_ value: String) -> Bool {
+        guard let route = parseCIDR(value) else { return false }
+        for cidr in ["172.19.0.0/30", "fdfe:dcba:9876::/126"] {
+            if let tunnel = parseCIDR(cidr), routesOverlap(route, tunnel) {
+                return false
+            }
+        }
+        return true
     }
 
     /// DNS 防泄漏改写（mode 为 fake-ip/redir-host 时调用，off 不进这里）。
@@ -2980,17 +3372,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 做什么：enable/enhanced-mode 定版；respect-rules=true 让远程
     /// nameserver 的解析流量跟路由规则走（境外上游经代理组出去，不从
     /// 物理网络直连境外 DNS 暴露真实 IP/跨区）；direct-nameserver 分流
-    /// 国内直连域名到国内 DoH；proxy-server-nameserver/default-nameserver
-    /// 只补缺失（节点域名与 DoH 域名引导解析，必然直连国内，只暴露节点
-    /// 域名本身）；fake-ip 时补 fake-ip-range/filter 缺失项。
-    /// 不做什么：订阅已有的 nameserver、nameserver-policy、fake-ip-filter、
-    /// fallback 等一律保留不覆盖（机场分流策略是配置真相，清洗也不删，
-    /// 见 ConfigSanitizer dns 段只删 listen）。ipv6Setting 非 nil 时同步
+    /// 国内直连域名到国内 DoH；proxy-server/default 只补缺失或空列表
+    /// （空列表在 respect-rules 下会让节点域名无从解析）；上游列表里
+    /// system://、dhcp://、回环/隧道地址条目移除（见
+    /// nameserverEntryIsUnusable），移空则回填默认；fake-ip 时补
+    /// fake-ip-range 缺失/不可用项，并把 *.lan/*.local 与排除域名
+    /// （+.域名）并入 fake-ip-filter——局域网名与排除域名要拿到真实
+    /// IP，订阅自带 filter 时只补缺失不覆盖其余条目；filter-mode 为
+    /// whitelist/rule 时 filter 语义反转/变规则，绝不注入并明说。
+    /// 不做什么：订阅已有的 nameserver、nameserver-policy、fallback 等
+    /// 保留不覆盖（机场分流策略是配置真相，清洗也不删，见
+    /// ConfigSanitizer dns 段只删 listen）。ipv6Setting 非 nil 时同步
     /// dns.ipv6：关 IPv6 时不回 AAAA 拦泄漏，但 NE 的 v6 默认路由保留，
     /// v6 字面量流量仍进隧道不绕物理网络（二选一取此，不关路由）。
     /// 注入字段若被核心拒绝，调用方以改写前 YAML 走 aggressive 降级。
     private static func applyDNSMode(
-        yaml: String, mode: String, ipv6Setting: Bool?
+        yaml: String, mode: String, ipv6Setting: Bool?,
+        excludedDomains: [String]
     ) -> (yaml: String, note: String) {
         var scalars: [(key: String, value: String)] = [
             ("enable", "true"),
@@ -3000,8 +3398,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let ipv6Setting {
             scalars.append(("ipv6", ipv6Setting ? "true" : "false"))
         }
-        var fillScalars: [(key: String, value: String)] = []
-        var fillLists: [(key: String, items: [String])] = [
+        let fillLists: [(key: String, items: [String])] = [
             ("nameserver", ["https://1.1.1.1/dns-query",
                             "https://8.8.8.8/dns-query"]),
             ("direct-nameserver", ["https://dns.alidns.com/dns-query",
@@ -3010,21 +3407,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                          "https://doh.pub/dns-query"]),
             ("default-nameserver", ["223.5.5.5", "119.29.29.29"]),
         ]
-        if mode == "fake-ip" {
-            fillScalars.append(("fake-ip-range", "198.18.0.1/16"))
-            fillLists.append(("fake-ip-filter", ["*.lan", "*.local"]))
-        }
+        let desiredFilter: [String] = mode == "fake-ip"
+            ? ["*.lan", "*.local"] + excludedDomains.map { "+.\($0)" }
+            : []
+        let managedKeys = Set(scalars.map { $0.key } + fillLists.map { $0.key }
+            + ["fake-ip-range", "fake-ip-filter"])
 
         var lines = yaml.components(separatedBy: "\n")
-        guard let dnsIndex = lines.firstIndex(where: { $0.hasPrefix("dns:") }) else {
+        guard let dnsIndex = lines.indices.first(where: {
+            topLevelKeyLine(lines[$0])?.key == "dns"
+        }) else {
             // 无 dns 段：文末新建完整段（文档结束标记 ... 之前）。
             var block = ["dns:"]
-            for field in scalars + fillScalars {
+            for field in scalars {
                 block.append("  \(field.key): \(field.value)")
+            }
+            if mode == "fake-ip" {
+                block.append("  fake-ip-range: 198.18.0.1/16")
             }
             for list in fillLists {
                 block.append("  \(list.key):")
                 for item in list.items { block.append("    - '\(item)'") }
+            }
+            if !desiredFilter.isEmpty {
+                block.append("  fake-ip-filter:")
+                for item in desiredFilter { block.append("    - '\(item)'") }
             }
             var insertAt = lines.count
             for index in lines.indices.reversed() {
@@ -3039,27 +3446,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     + "+国内分流上游）")
         }
 
-        // dns 段范围：到下一个顶层键为止。
-        var sectionEnd = lines.count
-        for index in (dnsIndex + 1)..<lines.count {
-            let line = lines[index]
-            if let first = line.first, first != " ", first != "\t",
-               !line.hasPrefix("#") {
-                sectionEnd = index
-                break
-            }
-        }
-        let rest = lines[dnsIndex].dropFirst("dns:".count)
-            .trimmingCharacters(in: .whitespaces)
+        let rest = topLevelKeyLine(lines[dnsIndex])?.rest ?? ""
         var changes: [String] = []
         var preserved: [String] = []
 
+        func makeNote() -> String {
+            var note = "DNS 改写（\(mode)）："
+                + (changes.isEmpty ? "订阅 dns 已符合，未改动"
+                   : changes.joined(separator: "、"))
+            if !preserved.isEmpty {
+                note += "；订阅已有 \(preserved.joined(separator: "/")) 保留不覆盖"
+            }
+            return note
+        }
+
         if rest.hasPrefix("{") {
-            // flow 风格 dns: {…}（单行或多行）：正则改标量、缺失字段插入。
+            // flow 风格 dns: {…}（可跨行）：段范围按括号配平找，
+            // flow 续行可能顶格，不能按下一个顶层键截断。
+            var sectionEnd = dnsIndex + 1
+            var depth = 0
+            var closed = false
+            while sectionEnd <= lines.count {
+                let line = lines[sectionEnd - 1]
+                var inSingle = false
+                var inDouble = false
+                for char in line {
+                    if char == "'" && !inDouble { inSingle.toggle() }
+                    if char == "\"" && !inSingle { inDouble.toggle() }
+                    if inSingle || inDouble { continue }
+                    if char == "{" || char == "[" { depth += 1 }
+                    if char == "}" || char == "]" { depth -= 1 }
+                }
+                if depth <= 0 {
+                    closed = true
+                    break
+                }
+                if sectionEnd == lines.count { break }
+                sectionEnd += 1
+            }
+            guard closed else {
+                return (yaml, "DNS 改写（\(mode)）未做：dns flow 段无闭合括号，"
+                    + "保留订阅原样")
+            }
             var sectionText = lines[dnsIndex..<sectionEnd].joined(separator: "\n")
-            for key in ["nameserver", "nameserver-policy", "fake-ip-filter"]
-            where flowHasKey(sectionText, key: key) {
-                preserved.append(key)
+            if flowHasKey(sectionText, key: "nameserver-policy") {
+                preserved.append("nameserver-policy")
             }
             var insertions: [String] = []
             for field in scalars {
@@ -3075,14 +3506,50 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     changes.append("补 \(field.key)")
                 }
             }
-            for field in fillScalars where !flowHasKey(sectionText, key: field.key) {
-                insertions.append("\(field.key): \(field.value)")
-                changes.append("补 \(field.key)")
+            if mode == "fake-ip" {
+                if let range = flowValue(in: sectionText, key: "fake-ip-range") {
+                    if !fakeIPRangeIsUsable(range) {
+                        sectionText = flowReplaceScalar(
+                            sectionText, key: "fake-ip-range",
+                            value: "198.18.0.1/16")
+                        changes.append("fake-ip-range 不可用（\(range)），已重置")
+                    }
+                } else {
+                    insertions.append("fake-ip-range: 198.18.0.1/16")
+                    changes.append("补 fake-ip-range")
+                }
             }
-            for list in fillLists where !flowHasKey(sectionText, key: list.key) {
-                let items = list.items.map { "'\($0)'" }.joined(separator: ", ")
-                insertions.append("\(list.key): [\(items)]")
-                changes.append("补 \(list.key)")
+            for list in fillLists {
+                let outcome = flowListOutcome(
+                    sectionText, key: list.key, defaults: list.items)
+                sectionText = outcome.text
+                if let change = outcome.change { changes.append(change) }
+                if outcome.preserved { preserved.append(list.key) }
+                if let insertion = outcome.insertion {
+                    insertions.append(insertion)
+                }
+            }
+            if mode == "fake-ip" {
+                let filterMode = flowValue(
+                    in: sectionText, key: "fake-ip-filter-mode") ?? "blacklist"
+                if filterMode != "blacklist" {
+                    changes.append("fake-ip-filter-mode=\(filterMode)，"
+                        + "未注入 lan/排除域名过滤")
+                    if flowHasKey(sectionText, key: "fake-ip-filter") {
+                        preserved.append("fake-ip-filter")
+                    }
+                } else {
+                    let outcome = flowFilterOutcome(
+                        sectionText, desired: desiredFilter)
+                    sectionText = outcome.text
+                    if let change = outcome.change { changes.append(change) }
+                    if outcome.preserved { preserved.append("fake-ip-filter") }
+                    if let insertion = outcome.insertion {
+                        insertions.append(insertion)
+                    }
+                }
+            } else if flowHasKey(sectionText, key: "fake-ip-filter") {
+                preserved.append("fake-ip-filter")
             }
             if !insertions.isEmpty {
                 if let close = sectionText.lastIndex(of: "}") {
@@ -3092,93 +3559,449 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     sectionText.insert(
                         contentsOf: separator + insertions.joined(separator: ", "),
                         at: close)
-                } else {
-                    return (yaml, "DNS 改写（\(mode)）未做：dns flow 段无闭合括号，"
-                        + "保留订阅原样")
                 }
             }
             lines.replaceSubrange(dnsIndex..<sectionEnd,
                                   with: sectionText.components(separatedBy: "\n"))
-        } else if !rest.isEmpty, !rest.hasPrefix("#") {
+            return (lines.joined(separator: "\n"), makeNote())
+        }
+
+        let isBlock = rest.isEmpty || rest.hasPrefix("#")
+            || rest.hasPrefix("&") || rest.hasPrefix("!")
+        guard isBlock else {
             // dns: *anchor 之类引用/标量：不冒险改写，明说。
             return (yaml, "DNS 改写（\(mode)）未做：dns 段是引用/标量写法"
                 + "（\(rest.prefix(40))），保留订阅原样")
-        } else {
-            // 块风格：找直接子键（最小缩进层），改值/补缺失。
-            func childKey(_ line: String) -> (indent: Int, key: String, value: String)? {
-                let indent = line.prefix(while: { $0 == " " }).count
-                guard indent > 0 else { return nil }
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard !trimmed.hasPrefix("-"), !trimmed.hasPrefix("#"),
-                      let colon = trimmed.firstIndex(of: ":") else { return nil }
-                let key = String(trimmed[..<colon])
-                guard !key.isEmpty,
-                      key.allSatisfy({ $0.isASCII
-                          && ($0.isLowercase || $0.isNumber || $0 == "-") })
-                else { return nil }
-                let value = trimmed[trimmed.index(after: colon)...]
-                    .trimmingCharacters(in: .whitespaces)
-                return (indent, key, value)
+        }
+
+        // 块风格：找直接子键（最小正缩进层，键可带引号、含合并键 <<），
+        // 改值/补缺失。子键缩进认错会把补的键嵌进上一键里拼坏 YAML，
+        // 故先认全子键再定层级。
+        func childKey(_ line: String) -> (indent: Int, key: String, value: String)? {
+            let indent = line.prefix(while: { $0 == " " }).count
+            guard indent > 0 else { return nil }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.hasPrefix("-"), !trimmed.hasPrefix("#") else {
+                return nil
             }
-            var childIndent = 2
+            if trimmed.hasPrefix("<<:") {
+                return (indent, "<<", String(trimmed.dropFirst(3))
+                    .trimmingCharacters(in: .whitespaces))
+            }
+            var key = ""
+            var cursor = trimmed.startIndex
+            if let first = trimmed.first, first == "\"" || first == "'" {
+                cursor = trimmed.index(after: cursor)
+                var found = false
+                while cursor < trimmed.endIndex {
+                    if trimmed[cursor] == first {
+                        found = true
+                        cursor = trimmed.index(after: cursor)
+                        break
+                    }
+                    key.append(trimmed[cursor])
+                    cursor = trimmed.index(after: cursor)
+                }
+                guard found else { return nil }
+            } else {
+                while cursor < trimmed.endIndex {
+                    let char = trimmed[cursor]
+                    guard char.isASCII,
+                          char.isLetter || char.isNumber
+                            || char == "-" || char == "_"
+                    else { break }
+                    key.append(char)
+                    cursor = trimmed.index(after: cursor)
+                }
+            }
+            guard !key.isEmpty, cursor < trimmed.endIndex,
+                  trimmed[cursor] == ":" else { return nil }
+            let after = trimmed.index(after: cursor)
+            if after < trimmed.endIndex {
+                let next = trimmed[after]
+                guard next == " " || next == "\t" else { return nil }
+            }
+            let value = after < trimmed.endIndex
+                ? String(trimmed[after...]).trimmingCharacters(in: .whitespaces)
+                : ""
+            return (indent, key, value)
+        }
+
+        var sectionEnd = topLevelSectionEnd(lines: lines, start: dnsIndex)
+        func childIndentAndPresent() -> (indent: Int, present: [String: [Int]]) {
+            var indents: [Int] = []
             for index in (dnsIndex + 1)..<sectionEnd {
                 if let parsed = childKey(lines[index]) {
-                    childIndent = parsed.indent
-                    break
+                    indents.append(parsed.indent)
                 }
             }
-            var present: [String: Int] = [:]
+            let indent = indents.min() ?? 2
+            var present: [String: [Int]] = [:]
             for index in (dnsIndex + 1)..<sectionEnd {
                 if let parsed = childKey(lines[index]),
-                   parsed.indent == childIndent, present[parsed.key] == nil {
-                    present[parsed.key] = index
+                   parsed.indent == indent {
+                    present[parsed.key, default: []].append(index)
                 }
             }
-            for key in ["nameserver", "nameserver-policy", "fake-ip-filter"]
-            where present[key] != nil {
-                preserved.append(key)
-            }
-            let pad = String(repeating: " ", count: childIndent)
-            var insertions: [String] = []
-            for field in scalars {
-                if let index = present[field.key] {
-                    let current = childKey(lines[index])?.value
-                        .split(separator: "#").first.map(String.init) ?? ""
-                    let normalized = current.trimmingCharacters(in: .whitespaces)
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                        .lowercased()
-                    if normalized != field.value {
-                        lines[index] = "\(pad)\(field.key): \(field.value)"
-                        changes.append("\(field.key)=\(field.value)")
-                    }
-                } else {
-                    insertions.append("\(pad)\(field.key): \(field.value)")
-                    changes.append("补 \(field.key)")
+            return (indent, present)
+        }
+        func childSpanEnd(from start: Int, indent: Int) -> Int {
+            var index = start + 1
+            while index < sectionEnd {
+                if let parsed = childKey(lines[index]),
+                   parsed.indent == indent {
+                    return index
                 }
+                index += 1
             }
-            for field in fillScalars where present[field.key] == nil {
+            return sectionEnd
+        }
+
+        var (childIndent, present) = childIndentAndPresent()
+        // 受管子键重复出现时删掉靠前的整块、只留最后一段：解析器后写
+        // 覆盖，只改第一处会被第二处盖回去，改写静默失效。
+        var duplicateRanges: [Range<Int>] = []
+        for key in managedKeys {
+            guard let occurrences = present[key], occurrences.count > 1 else {
+                continue
+            }
+            for start in occurrences.dropLast() {
+                duplicateRanges.append(
+                    start..<childSpanEnd(from: start, indent: childIndent))
+            }
+            changes.append("dns 内 \(key) 重复，已只保留最后一段")
+        }
+        if !duplicateRanges.isEmpty {
+            for range in duplicateRanges.sorted(by: { $0.lowerBound > $1.lowerBound }) {
+                lines.removeSubrange(range)
+                sectionEnd -= range.count
+            }
+            (childIndent, present) = childIndentAndPresent()
+        }
+        if present["nameserver-policy"] != nil {
+            preserved.append("nameserver-policy")
+        }
+        let pad = String(repeating: " ", count: childIndent)
+        var insertions: [String] = []
+        // 行级编辑（替换整块/删行/插入条目）收集后按位置倒序应用，
+        // 避免下标漂移。
+        var edits: [(range: Range<Int>, replacement: [String])] = []
+
+        for field in scalars {
+            if let index = present[field.key]?.last {
+                let current = yamlScalarText(childKey(lines[index])?.value ?? "")
+                if current != field.value {
+                    lines[index] = "\(pad)\(field.key): \(field.value)"
+                    changes.append("\(field.key)=\(field.value)")
+                }
+            } else {
                 insertions.append("\(pad)\(field.key): \(field.value)")
                 changes.append("补 \(field.key)")
             }
-            for list in fillLists where present[list.key] == nil {
-                insertions.append("\(pad)\(list.key):")
-                for item in list.items {
-                    insertions.append("\(pad)  - '\(item)'")
+        }
+        if mode == "fake-ip" {
+            if let index = present["fake-ip-range"]?.last {
+                let current = yamlScalarText(childKey(lines[index])?.value ?? "")
+                if !fakeIPRangeIsUsable(current) {
+                    lines[index] = "\(pad)fake-ip-range: 198.18.0.1/16"
+                    changes.append("fake-ip-range 不可用（\(current)），已重置")
                 }
-                changes.append("补 \(list.key)")
-            }
-            if !insertions.isEmpty {
-                lines.insert(contentsOf: insertions, at: dnsIndex + 1)
+            } else {
+                insertions.append("\(pad)fake-ip-range: 198.18.0.1/16")
+                changes.append("补 fake-ip-range")
             }
         }
 
-        var note = "DNS 改写（\(mode)）："
-            + (changes.isEmpty ? "订阅 dns 已符合，未改动"
-               : changes.joined(separator: "、"))
-        if !preserved.isEmpty {
-            note += "；订阅已有 \(preserved.joined(separator: "/")) 保留不覆盖"
+        // 列表子键现状：条目（flow 内联/单标量/块条目三形态）、块范围、
+        // 条目缩进。空列表与全不可用都按缺失处理。
+        func listState(_ key: String) -> (
+            present: Bool, span: Range<Int>, entries: [String],
+            itemLines: [Int], itemIndent: Int, inline: Bool
+        ) {
+            guard let index = present[key]?.last else {
+                return (false, dnsIndex..<dnsIndex, [], [], childIndent + 2, false)
+            }
+            let span = index..<childSpanEnd(from: index, indent: childIndent)
+            let value = childKey(lines[index])?.value ?? ""
+            let valueText = value.split(separator: "#").first
+                .map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+            if valueText.hasPrefix("[") {
+                var joined = valueText
+                var cursor = index + 1
+                while !joined.contains("]") && cursor < span.upperBound {
+                    joined += "\n" + lines[cursor]
+                    cursor += 1
+                }
+                return (true, span, flowItems(joined), [],
+                        childIndent + 2, true)
+            }
+            if !valueText.isEmpty {
+                return (true, span, [valueText], [], childIndent + 2, true)
+            }
+            var entries: [String] = []
+            var itemLines: [Int] = []
+            var itemIndent = childIndent + 2
+            for cursor in span.dropFirst() {
+                let line = lines[cursor]
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed == "-" || trimmed.hasPrefix("- ") else {
+                    continue
+                }
+                if itemLines.isEmpty {
+                    itemIndent = line.prefix(while: { $0 == " " }).count
+                }
+                itemLines.append(cursor)
+                entries.append(String(trimmed.dropFirst())
+                    .trimmingCharacters(in: .whitespaces))
+            }
+            return (true, span, entries, itemLines, itemIndent, false)
         }
-        return (lines.joined(separator: "\n"), note)
+        func filledBlock(_ key: String, _ items: [String]) -> [String] {
+            ["\(pad)\(key):"] + items.map { "\(pad)  - '\($0)'" }
+        }
+
+        for list in fillLists {
+            let state = listState(list.key)
+            if !state.present {
+                insertions.append(contentsOf: filledBlock(list.key, list.items))
+                changes.append("补 \(list.key)")
+                continue
+            }
+            let usable = state.entries.filter { !nameserverEntryIsUnusable($0) }
+            let removed = state.entries.count - usable.count
+            if usable.isEmpty {
+                edits.append((state.span, filledBlock(list.key, list.items)))
+                changes.append(state.entries.isEmpty
+                    ? "\(list.key) 为空列表，已回填默认上游"
+                    : "\(list.key) 全为不可用上游，已回填默认上游")
+            } else if removed > 0 {
+                if state.inline {
+                    edits.append((state.span, filledBlock(list.key, usable.map {
+                        $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    })))
+                } else {
+                    for (offset, lineIndex) in state.itemLines.enumerated()
+                    where nameserverEntryIsUnusable(state.entries[offset]) {
+                        edits.append((lineIndex..<(lineIndex + 1), []))
+                    }
+                }
+                changes.append("\(list.key) 移除不可用上游 \(removed) 条"
+                    + "（system/dhcp/回环/隧道地址）")
+                preserved.append(list.key)
+            } else {
+                preserved.append(list.key)
+            }
+        }
+
+        if mode == "fake-ip" {
+            let filterMode = present["fake-ip-filter-mode"]?.last.map {
+                yamlScalarText(childKey(lines[$0])?.value ?? "")
+            } ?? "blacklist"
+            if filterMode != "blacklist" {
+                changes.append("fake-ip-filter-mode=\(filterMode)，"
+                    + "未注入 lan/排除域名过滤")
+                if present["fake-ip-filter"] != nil {
+                    preserved.append("fake-ip-filter")
+                }
+            } else {
+                let state = listState("fake-ip-filter")
+                if !state.present {
+                    insertions.append(contentsOf:
+                        filledBlock("fake-ip-filter", desiredFilter))
+                    changes.append("补 fake-ip-filter（lan/local"
+                        + (excludedDomains.isEmpty ? "" : "+排除域名") + "）")
+                } else {
+                    let existing = Set(state.entries.map {
+                        $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                            .lowercased()
+                    })
+                    let missing = desiredFilter.filter { wanted in
+                        if existing.contains(wanted.lowercased()) { return false }
+                        // +.lan 已覆盖 *.lan（后缀含子域），不重复加。
+                        if wanted.hasPrefix("*."),
+                           existing.contains("+." + wanted.dropFirst(2)) {
+                            return false
+                        }
+                        return true
+                    }
+                    if state.entries.isEmpty {
+                        edits.append((state.span,
+                                      filledBlock("fake-ip-filter", desiredFilter)))
+                        changes.append("fake-ip-filter 为空列表，已回填"
+                            + "（lan/local+排除域名）")
+                    } else if !missing.isEmpty {
+                        if state.inline {
+                            let merged = state.entries.map {
+                                $0.trimmingCharacters(
+                                    in: CharacterSet(charactersIn: "\"'"))
+                            } + missing
+                            edits.append((state.span,
+                                          filledBlock("fake-ip-filter", merged)))
+                        } else {
+                            let insertAt = (state.itemLines.last ?? state.span.lowerBound) + 1
+                            let itemPad = String(
+                                repeating: " ", count: state.itemIndent)
+                            edits.append((insertAt..<insertAt,
+                                          missing.map { "\(itemPad)- '\($0)'" }))
+                        }
+                        changes.append("fake-ip-filter 并入 \(missing.count) 条"
+                            + "（lan/local/排除域名）")
+                        preserved.append("fake-ip-filter")
+                    } else {
+                        preserved.append("fake-ip-filter")
+                    }
+                }
+            }
+        } else if present["fake-ip-filter"] != nil {
+            preserved.append("fake-ip-filter")
+        }
+
+        for edit in edits.sorted(by: { $0.range.lowerBound > $1.range.lowerBound }) {
+            lines.replaceSubrange(edit.range, with: edit.replacement)
+        }
+        if !insertions.isEmpty {
+            lines.insert(contentsOf: insertions, at: dnsIndex + 1)
+        }
+        return (lines.joined(separator: "\n"), makeNote())
+    }
+
+    /// flow 列表条目拆分（引号内逗号不拆），条目去引号去空白。
+    private static func flowItems(_ text: String) -> [String] {
+        guard let open = text.firstIndex(of: "["),
+              let close = text.lastIndex(of: "]"), open < close else {
+            return []
+        }
+        let inner = text[text.index(after: open)..<close]
+        var items: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        for char in inner {
+            if char == "'" && !inDouble { inSingle.toggle() }
+            if char == "\"" && !inSingle { inDouble.toggle() }
+            if char == "," && !inSingle && !inDouble {
+                items.append(current)
+                current = ""
+            } else {
+                current.append(char)
+            }
+        }
+        items.append(current)
+        return items.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        }.filter { !$0.isEmpty }
+    }
+
+    /// flow 段里 key 的列表值范围（key: [...]，括号配平、引号内不计）。
+    private static func flowListRange(
+        _ text: String, key: String
+    ) -> Range<String.Index>? {
+        let pattern = "(?<![A-Za-z-])" + NSRegularExpression.escapedPattern(for: key)
+            + "\\s*:\\s*\\["
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                in: text, range: NSRange(text.startIndex..., in: text)),
+              let matched = Range(match.range, in: text) else {
+            return nil
+        }
+        var depth = 0
+        var inSingle = false
+        var inDouble = false
+        var cursor = text.index(before: matched.upperBound)
+        while cursor < text.endIndex {
+            let char = text[cursor]
+            if char == "'" && !inDouble { inSingle.toggle() }
+            if char == "\"" && !inSingle { inDouble.toggle() }
+            if !inSingle && !inDouble {
+                if char == "[" { depth += 1 }
+                if char == "]" {
+                    depth -= 1
+                    if depth == 0 {
+                        return matched.lowerBound..<text.index(after: cursor)
+                    }
+                }
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
+    }
+
+    /// flow 上游列表处理：缺失给插入串，空/全不可用回填，混杂移除坏条目。
+    private static func flowListOutcome(
+        _ text: String, key: String, defaults: [String]
+    ) -> (text: String, change: String?, preserved: Bool, insertion: String?) {
+        let rendered = defaults.map { "'\($0)'" }.joined(separator: ", ")
+        guard flowHasKey(text, key: key) else {
+            return (text, "补 \(key)", false, "\(key): [\(rendered)]")
+        }
+        guard let range = flowListRange(text, key: key) else {
+            // 单标量形态（nameserver: 223.5.5.5）：可用则保留，
+            // 不可用则整表回填。
+            if let value = flowValue(in: text, key: key),
+               !nameserverEntryIsUnusable(value) {
+                return (text, nil, true, nil)
+            }
+            let replaced = flowReplaceScalar(
+                text, key: key, value: "[\(rendered)]")
+            return (replaced, "\(key) 为不可用上游，已回填默认上游", false, nil)
+        }
+        let entries = flowItems(String(text[range]))
+        let usable = entries.filter { !nameserverEntryIsUnusable($0) }
+        if usable.isEmpty {
+            var result = text
+            result.replaceSubrange(range, with: "\(key): [\(rendered)]")
+            return (result, entries.isEmpty
+                ? "\(key) 为空列表，已回填默认上游"
+                : "\(key) 全为不可用上游，已回填默认上游", false, nil)
+        }
+        if usable.count < entries.count {
+            var result = text
+            let kept = usable.map { "'\($0)'" }.joined(separator: ", ")
+            result.replaceSubrange(range, with: "\(key): [\(kept)]")
+            return (result,
+                    "\(key) 移除不可用上游 \(entries.count - usable.count) 条"
+                    + "（system/dhcp/回环/隧道地址）", true, nil)
+        }
+        return (text, nil, true, nil)
+    }
+
+    /// flow fake-ip-filter 并入 lan/local/排除域名（只补缺失）。
+    private static func flowFilterOutcome(
+        _ text: String, desired: [String]
+    ) -> (text: String, change: String?, preserved: Bool, insertion: String?) {
+        let rendered = desired.map { "'\($0)'" }.joined(separator: ", ")
+        guard flowHasKey(text, key: "fake-ip-filter") else {
+            return (text, "补 fake-ip-filter（lan/local+排除域名）", false,
+                    "fake-ip-filter: [\(rendered)]")
+        }
+        guard let range = flowListRange(text, key: "fake-ip-filter") else {
+            return (text, nil, true, nil)
+        }
+        let entries = flowItems(String(text[range]))
+        if entries.isEmpty {
+            var result = text
+            result.replaceSubrange(
+                range, with: "fake-ip-filter: [\(rendered)]")
+            return (result, "fake-ip-filter 为空列表，已回填（lan/local+排除域名）",
+                    false, nil)
+        }
+        let existing = Set(entries.map { $0.lowercased() })
+        let missing = desired.filter { wanted in
+            if existing.contains(wanted.lowercased()) { return false }
+            if wanted.hasPrefix("*."),
+               existing.contains("+." + wanted.dropFirst(2)) {
+                return false
+            }
+            return true
+        }
+        guard !missing.isEmpty else { return (text, nil, true, nil) }
+        var result = text
+        let merged = (entries + missing).map { "'\($0)'" }
+            .joined(separator: ", ")
+        result.replaceSubrange(range, with: "fake-ip-filter: [\(merged)]")
+        return (result, "fake-ip-filter 并入 \(missing.count) 条"
+            + "（lan/local/排除域名）", true, nil)
     }
 
     /// flow 映射里是否有 key（词边界匹配，nameserver 不误命中
@@ -3189,7 +4012,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return text.range(of: pattern, options: .regularExpression) != nil
     }
 
-    /// flow 映射里把 key 的标量值替换为 value（只换第一处）。
+    /// flow 映射里把 key 的标量值替换为 value（全部出现：重复键后写
+    /// 覆盖，只换第一处会被第二处盖回去）。
     private static func flowReplaceScalar(
         _ text: String, key: String, value: String
     ) -> String {
@@ -3198,15 +4022,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard let regex = try? NSRegularExpression(pattern: pattern) else {
             return text
         }
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              let whole = Range(match.range, in: text),
-              let head = Range(match.range(at: 1), in: text) else {
-            return text
-        }
-        return text.replacingCharacters(in: whole, with: String(text[head]) + value)
+        return regex.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text),
+            withTemplate: "$1" + value.replacingOccurrences(of: "$", with: "$$"))
     }
-
     // MARK: JSON 小工具（类型明确，布尔与数字严格区分）
 
     private static let validModes: Set<String> = ["rule", "global", "direct"]

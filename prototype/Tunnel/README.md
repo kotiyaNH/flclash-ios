@@ -102,10 +102,10 @@ JSON-RPC 口径（`crates/proto/src/registry.rs` 方法表、`crates/message` �
 | IPv4 地址 | `172.19.0.1/30` | 与 FlClash 安卓端一致；核心 `vpn_options` 测试即以此口径为准 |
 | IPv4 DNS | `172.19.0.2` | 核心据 `tun.start` 的 dns 做 `172.19.0.2:53` dns_hijack |
 | IPv6 地址 | `fdfe:dcba:9876::1/126`，DNS `fdfe:dcba:9876::2` | 同安卓端；双栈默认路由防 v6 绕过隧道泄漏。配置里 ipv6 关时核心不回 AAAA，但系统侧 v6 路由仍需在 |
-| 路由 | v4/v6 各一条默认路由，无 excludedRoutes | 局域网流量也进隧道、由规则 DIRECT 放行；避免私网排除段与隧道 /30、fake-ip 段（`198.18.0.1/16`）的优先级纠缠。代价：局域网发现类流量（mDNS 等组播）进不了隧道，本就不经 TUN |
-| DNS 设置 | 两台隧道 DNS + `matchDomains [""]` | 全域名走隧道 DNS，核心 hijack 后按配置解析 |
-| MTU | 1280（NE 设置与 `tun.start` 同值） | 核心默认 9000 是桌面/安卓 TUN 口径；iOS utun + 蜂窝路径取 IPv6 最小 MTU 保证不分片，代价小包开销略增。常量在 `TunnelNet.mtu`，真机测速后可调 |
-| 内存 | options 全 0（44 MiB 上限 / 6 MiB 余量） | 扩展内存上限约 50MB，核心 iOS profile 已按此调好；jemalloc 立即还页 |
+| 路由 | v4/v6 各一条默认路由；`excludedRoutes` 显式下发才排除 | 默认局域网流量也进隧道、由规则 DIRECT 放行；排除路由流量完全绕过隧道，与隧道段/fake-ip 段（含订阅自带 `fake-ip-range`）任意重叠的条目会被跳过并记诊断。`excludedDomains` 不走 NE（无域名路由排除），清洗（大小写/`*.`·`+.` 前缀/URL 取主机/IDN 转 punycode）后注入 `DOMAIN-SUFFIX,…,DIRECT` 规则置于 rules 最前，盖过订阅同域名规则；global/direct 模式规则不求值、排除不生效并进 warnings |
+| DNS 设置 | 两台隧道 DNS + `matchDomains [""]`；`dnsMode` 默认 fake-ip | 全域名走隧道 DNS，核心 dns_hijack 接管不泄漏到物理 DNS。fake-ip/redir-host 时改写 dns 段：`respect-rules: true` 远程解析跟规则走代理、`direct-nameserver` 国内分流、上游补缺失/空列表、移除 `system://`/`dhcp://`/回环/隧道地址等隧道内不可用上游（移空回填默认）、fake-ip 时 `*.lan`/`*.local`/排除域名并入 `fake-ip-filter`（`fake-ip-filter-mode: whitelist/rule` 时不注入）；订阅已有 nameserver/nameserver-policy 保留，清洗只删 `dns.listen`。`dnsMode: off` = 不覆盖订阅 dns（不是关 DNS）；订阅 dns 缺失/关闭时解析可能全失败，进 warnings 明说。关 IPv6 时 `dns.ipv6: false` 拦 AAAA，v6 默认路由保留防绕过 |
+| MTU | 默认 1400，可调 1280/1400/1500（NE 设置与 `tun.start` 同值） | 1500 在 PPPoE/蜂窝路径易分片或 PMTU 黑洞，1280 最稳但包数多约 9%；1400 留 100 字节封装余量为折中。经 `providerConfiguration.mtu` 启动带入，改后重启隧道 |
+| 内存/worker | worker 自动按核数封顶 4（`workerThreads` 0=自动、1–4 显式）；44 MiB 上限 / 6 MiB 余量不变 | 扩展内存上限约 50MB，加线程不加内存上限，靠看门狗收缩；`concord_start` 进程内只生效一次，进程复用时 status 的 `workerThreads`（实际）与 `workerThreadsRequested`（请求）可不同 |
 | 内存压力 | DispatchSource `.normal/.warning/.critical` → level 0/2/3 | 与 `concord_memory_pressure` 口径对齐；`sleep` 时另调 `core.releaseMemory` |
 | 网络变化 | NWPathMonitor 签名变化 → `network.update {interfaceChanged:true}` | Wi-Fi/蜂窝切换时让核心关旧连接、重置解析器 |
 
@@ -137,9 +137,17 @@ options.testUrl/testUrl）再映射，探不到如实报错；未知字段仅当
 等宿主自有项拒绝。任一不可控项整单回 error、不部分应用假装成功。
 布尔与数字严格区分（JSON 数字 1 不当 true）。
 
-`providerConfiguration` 键：`yaml`（String）、`name`（String）、
+`providerConfiguration` 键：`configYAML`/`yaml`（String）、`name`（String）、
 `mode`（String?）、`selectedProxies`（[String:String]?）、
-`settings`（[String:Any]?，plist 类型）。
+`settings`（[String:Any]?，plist 类型；`logLevel` 默认 warning、
+`sniffing` 默认 false）、性能/排除项（顶层优先，settings 同名兜底，
+只在启动生效）：`mtu`（Int 1280/1400/1500，默认 1400）、
+`workerThreads`（Int 0=自动封顶 4）、`excludedRoutes`（[String] CIDR）、
+`excludedDomains`（[String] 域名，后缀匹配）、
+`dnsMode`（String fake-ip/redir-host/off，默认 fake-ip）。
+`status` 回读 `mtu/workerThreads/workerThreadsRequested/logLevel/
+dnsMode/dnsEnhancedMode/excludedRouteCount/excludedDomainCount/streams`
+（各流 events/unparsed/lastEventAt/lastKeys 诊断）。
 
 ## 已知风险 / 未验点
 
@@ -158,7 +166,7 @@ options.testUrl/testUrl）再映射，探不到如实报错；未知字段仅当
   App Group 时缓存只能放扩展沙盒，靠上次运行留存）。
 - **内存**：44 MiB 核心上限 + Swift/NE 开销，逼近扩展约 50MB 上限；
   大规则集/geo 库需真机实测裁剪，内存压力回调是否够及时未验。
-- **MTU 1280** 未经真机测速，与 1500/9000 的吞吐差异待测。
+- **MTU 1400** 未经真机测速，与 1280/1500 的吞吐差异待测；弱网大包卡死可切 1280 对比。
 - **connection.watch 事件形状**：文档只给了 opened/closed/counters/ended
   与 resync 策略，未给字段级 schema；连接缓存按多种形状容错解析
   （快照数组/对象、type/kind/event、嵌套 connection），真机需核对实际形状，
