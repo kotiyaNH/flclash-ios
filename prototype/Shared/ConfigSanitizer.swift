@@ -20,6 +20,17 @@ struct ConfigReport: Codable, Equatable {
     var originalBytes: Int = 0
     var sanitizedBytes: Int = 0
     var aggressive: Bool = false
+    /// 喂核心 YAML 里 sniffer.enable 的定版值（process 传了 sniffing 时
+    /// 必有值；未传且非 aggressive 时为 nil，表示订阅原样未动）。
+    /// Optional 是为兼容旧版报告 JSON 解码（缺键不抛错）。
+    var snifferEnable: Bool?
+    /// sniffer 段处理方式：injected（无段注入规范段）/
+    /// subscription-preserved（保留订阅字段只定版 enable）/
+    /// subscription+sniff-map（订阅段缺 sniff 协议表，补规范表）/
+    /// aggressive-canonical（降级时整段换规范段）/
+    /// replaced-uneditable（别名/标量等不可编辑形态整段替换）/
+    /// unparsed-unchanged（文档无法切段，未能定版，调用方须警告）。
+    var snifferAction: String?
 
     /// 被跳过的节点数（重名、未知类型、无名等不可用节点）。
     var skippedCount: Int {
@@ -34,6 +45,10 @@ struct ConfigReport: Codable, Equatable {
         text += "，规则 \(ruleCount)"
         if droppedRules > 0 { text += "（删 \(droppedRules)）" }
         text += "，provider \(providerCount)/\(ruleProviderCount)"
+        if let snifferEnable {
+            text += "，嗅探\(snifferEnable ? "开" : "关")"
+            if let snifferAction { text += "（\(snifferAction)）" }
+        }
         if !removedTopLevelKeys.isEmpty {
             text += "，移除顶层键 " + removedTopLevelKeys.joined(separator: ",")
         }
@@ -57,6 +72,9 @@ struct ConfigReport: Codable, Equatable {
         lines.append("providers=\(providerCount) ruleProviders=\(ruleProviderCount)")
         lines.append("groups=\(groupCount) droppedGroups=\(droppedGroups.count)")
         lines.append("rules=\(ruleCount) droppedRules=\(droppedRules) rewritten=\(rewrittenRules)")
+        if let snifferEnable {
+            lines.append("snifferEnable=\(snifferEnable) snifferAction=\(snifferAction ?? "-")")
+        }
         return lines.joined(separator: "\n")
     }
 }
@@ -78,7 +96,23 @@ struct SanitizedConfig {
 ///   个别不支持的节点由核心单独搁置，不整份失败）。
 /// - 二级（aggressive，apply 仍失败时降级重试）：另删 proxy-providers/
 ///   rule-providers 段与 RULE-SET 规则、未知类型节点、组内 use: 行
-///   （因此变空的组整组删除并连带清理引用它的组员/规则）、sniffer 关闭。
+///   （因此变空的组整组删除并连带清理引用它的组员/规则）。
+///
+/// sniffer 定版（sniffing 参数，settings.sniffing 的唯一落点）：
+/// 上游 Concord 的 config.patch 没有 sniffing/sniffer 字段（对照
+/// app/lib/core/api/core_api.dart 的 ConfigPatch 与 mapping.dart 的
+/// configPatchOf，嗅探只经 recipe 把 sniffer 段写进 profile YAML），
+/// 所以开/关都必须落到喂核心 YAML 的 sniffer.enable，不靠 patch 猜字段。
+/// - 传了 sniffing（一级）：订阅已有 sniffer 段时只定版 enable，
+///   其余字段（override-destination/force-dns-mapping/parse-pure-ip/
+///   force-domain/skip-*/sniff.HTTP|TLS|QUIC 端口）原样保留；开且段内
+///   缺 sniff 协议表时补规范表（enable 无协议表可能等于没开）；无段时
+///   在文末注入规范段；关时同样只定版 enable=false，字段保留待再开。
+/// - 传了 sniffing（aggressive）：订阅 sniffer 段整段换规范段——降级
+///   重试要排除的正是订阅段本身可能畸形，但开/关仍按 settings 定版，
+///   不再无条件关掉。
+/// - 未传 sniffing（主 App 导入预检）：一级原样不动；aggressive 沿旧
+///   口径把 enable=true 改 false。
 ///
 /// 解析不确定（无顶层键、flow 列表跨行无法配平、锚点引用条目等）时
 /// 保守原文直通该段，报告计数尽力。无任何改动时原文逐字直通。
@@ -105,7 +139,9 @@ enum ConfigSanitizer {
         "mixed-port", "port", "socks-port", "redir-port", "tproxy-port",
     ]
 
-    static func process(_ yaml: String, aggressive: Bool = false) -> SanitizedConfig {
+    static func process(
+        _ yaml: String, aggressive: Bool = false, sniffing: Bool? = nil
+    ) -> SanitizedConfig {
         var report = ConfigReport()
         report.aggressive = aggressive
         report.originalBytes = yaml.utf8.count
@@ -145,6 +181,10 @@ enum ConfigSanitizer {
         }
         if sections.isEmpty {
             // 解析不确定（空文件/纯 flow 文档/非 YAML）：原文直通。
+            // sniffing 定版落不下去必须在报告里明说，不能假装已生效。
+            if sniffing != nil {
+                report.snifferAction = "unparsed-unchanged"
+            }
             return SanitizedConfig(yaml: yaml, report: report, usableNames: [])
         }
         for section in sections {
@@ -282,6 +322,8 @@ enum ConfigSanitizer {
 
         // MARK: 第二遍输出
         var changedAny = false
+        var snifferSectionCount = 0
+        var snifferActions: [String] = []
         var output: [String] = []
         output.append(contentsOf: lines[0..<preambleEnd])
 
@@ -394,29 +436,17 @@ enum ConfigSanitizer {
                 output.append(contentsOf: kept)
 
             case "sniffer":
-                let snifferValue = section.value.trimmingCharacters(in: .whitespaces)
-                if aggressive && snifferValue.hasPrefix("{")
-                    && boolScalar(flowFieldRaw(snifferValue, field: "enable") ?? "") == true {
-                    output.append("sniffer: " + replaceFlowField(
-                        snifferValue, field: "enable", rawValue: "false"))
-                    output.append(contentsOf: sectionLines.dropFirst())
-                    changedAny = true
-                } else if aggressive {
-                    var kept: [String] = []
-                    for line in sectionLines {
-                        if let parsed = indentedKey(line), parsed.key == "enable",
-                           boolScalar(parsed.value) == true {
-                            kept.append(String(repeating: " ", count: indentWidth(line))
-                                + "enable: false")
-                            changedAny = true
-                        } else {
-                            kept.append(line)
-                        }
-                    }
-                    output.append(contentsOf: kept)
-                } else {
-                    output.append(contentsOf: sectionLines)
+                // 重复 sniffer 段逐段定版：核心取首段还是末段不确定，
+                // 每段 enable 都定版则任一口径结果一致。
+                snifferSectionCount += 1
+                let emitted = emitSnifferSection(
+                    sectionLines: sectionLines, sectionValue: section.value,
+                    aggressive: aggressive, sniffing: sniffing)
+                if emitted.changed { changedAny = true }
+                if let action = emitted.action, !snifferActions.contains(action) {
+                    snifferActions.append(action)
                 }
+                output.append(contentsOf: emitted.lines)
 
             default:
                 if portKeys.contains(key) {
@@ -441,6 +471,34 @@ enum ConfigSanitizer {
             }
         }
 
+        // sniffer 定版收尾：无段注入规范段（开/关都写明，不靠核心默认
+        // 猜——订阅无段时核心默认关，用户开嗅探必须有段才生效，用户关
+        // 嗅探写明 enable:false 也防核心默认口径变化）。
+        if let sniffing {
+            report.snifferEnable = sniffing
+            if snifferSectionCount == 0 {
+                let canonical = canonicalSnifferLines(enable: sniffing)
+                // 文档以 "..." 结尾时插到它之前，否则新段落在文档外。
+                if let lastIndex = output.lastIndex(where: {
+                    !$0.trimmingCharacters(in: .whitespaces).isEmpty
+                }), output[lastIndex].trimmingCharacters(in: .whitespaces) == "..." {
+                    output.insert(contentsOf: canonical, at: lastIndex)
+                } else {
+                    output.append(contentsOf: canonical)
+                }
+                changedAny = true
+                snifferActions.append("injected")
+            }
+            if !snifferActions.isEmpty {
+                report.snifferAction = snifferActions.joined(separator: ",")
+            }
+        } else if aggressive {
+            // 未传 sniffing 的 aggressive 沿旧口径强制关（见 emitSnifferSection）。
+            report.snifferEnable = false
+            report.snifferAction = snifferSectionCount == 0
+                ? "absent-default-off" : snifferActions.joined(separator: ",")
+        }
+
         if !changedAny {
             // 无其它改动也要解双引号 \U/\u 转义（见 decodeDoubleQuotedEscapes），
             // 否则节点名 emoji 在核心/界面显示成 U0001F500 字面量。
@@ -455,6 +513,194 @@ enum ConfigSanitizer {
         result = decodeDoubleQuotedEscapes(result)
         report.sanitizedBytes = result.utf8.count
         return SanitizedConfig(yaml: result, report: report, usableNames: usableNames)
+    }
+
+    // MARK: sniffer 段定版
+
+    /// 规范 sniffer 段。字段与默认值对齐上游 Sniffer 模型
+    /// （app/lib/models/clash_config.dart：override-destination /
+    /// force-dns-mapping / parse-pure-ip 默认 true）；协议端口用
+    /// mihomo/Concord 通行默认（HTTP 80、8080-8880，TLS/QUIC 443、8443），
+    /// 端口写字符串（上游 SnifferConfig.ports 是 [String]）。
+    /// 关时只写 enable:false，不带协议表，免得核心仍预解析首包。
+    private static func canonicalSnifferLines(enable: Bool) -> [String] {
+        if !enable {
+            return ["sniffer:", "  enable: false"]
+        }
+        return [
+            "sniffer:",
+            "  enable: true",
+            "  override-destination: true",
+            "  force-dns-mapping: true",
+            "  parse-pure-ip: true",
+            "  sniff:",
+            "    HTTP:",
+            "      ports: [\"80\", \"8080-8880\"]",
+            "    TLS:",
+            "      ports: [\"443\", \"8443\"]",
+            "    QUIC:",
+            "      ports: [\"443\", \"8443\"]",
+        ]
+    }
+
+    private static let canonicalSniffFlowMap =
+        "{HTTP: {ports: [\"80\", \"8080-8880\"]}, "
+        + "TLS: {ports: [\"443\", \"8443\"]}, "
+        + "QUIC: {ports: [\"443\", \"8443\"]}}"
+
+    /// 单个 sniffer 段定版。sniffing 非 nil 时 enable 必等于它；
+    /// sniffing 为 nil 只在 aggressive 时被调用到强制关逻辑，
+    /// 一级原样返回。订阅字段保留口径见 process 的 sniffer 说明。
+    private static func emitSnifferSection(
+        sectionLines: [String], sectionValue: String,
+        aggressive: Bool, sniffing: Bool?
+    ) -> (lines: [String], changed: Bool, action: String?) {
+        guard let sniffing else {
+            if !aggressive {
+                return (sectionLines, false, nil)
+            }
+            // 旧口径：仅把 enable=true 改 false，其余不动。
+            let forced = emitSnifferSection(
+                sectionLines: sectionLines, sectionValue: sectionValue,
+                aggressive: false, sniffing: false)
+            // 段里本来就关/无 enable 时 forced 会补 enable:false，
+            // 那是无害的明示，仍算 aggressive 关。
+            return (forced.lines, forced.changed, "aggressive-off")
+        }
+        if aggressive {
+            // 降级重试：订阅段可能正是 apply 被拒的原因，整段换规范段，
+            // 但开/关按 settings 定版，不无条件关。
+            let canonical = canonicalSnifferLines(enable: sniffing)
+            // 段尾空行保留，免得与下一段粘连观感变差（YAML 无碍）。
+            var trailingBlanks: [String] = []
+            for line in sectionLines.reversed() {
+                if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    trailingBlanks.append(line)
+                } else {
+                    break
+                }
+            }
+            let lines = canonical + trailingBlanks
+            return (lines, lines != sectionLines, "aggressive-canonical")
+        }
+
+        var value = sectionValue.trimmingCharacters(in: .whitespaces)
+        if value.hasPrefix("#") { value = "" }
+
+        // flow 风格：sniffer: {enable: …, sniff: {…}}（可跨行，段内配平）
+        if value.hasPrefix("{") {
+            var joined = value
+            var cursor = 1
+            while !flowBalanced(joined) && cursor < sectionLines.count {
+                joined += "\n" + sectionLines[cursor]
+                cursor += 1
+            }
+            guard flowBalanced(joined) else {
+                // flow 不配平：整段换规范段，定版优先于保留畸形段。
+                return (canonicalSnifferLines(enable: sniffing), true,
+                        "replaced-uneditable")
+            }
+            var text = joined
+            var action = "subscription-preserved"
+            if flowFieldPresent(text, field: "enable") {
+                text = replaceFlowField(
+                    text, field: "enable",
+                    rawValue: sniffing ? "true" : "false")
+            } else {
+                text = insertFlowField(
+                    text, field: "enable",
+                    rawValue: sniffing ? "true" : "false")
+            }
+            if sniffing && !flowFieldPresent(text, field: "sniff") {
+                text = insertFlowField(
+                    text, field: "sniff", rawValue: canonicalSniffFlowMap)
+                action = "subscription+sniff-map"
+            }
+            var lines = ["sniffer: " + text]
+            if cursor < sectionLines.count {
+                lines.append(contentsOf: sectionLines[cursor...])
+            }
+            return (lines, lines != sectionLines, action)
+        }
+
+        // 别名/标量/null 等不可编辑形态：整段换规范段（定版优先；
+        // 别名指向的锚点段本身在别处，不受影响）。
+        let isAnchor = value.hasPrefix("&")
+        if !value.isEmpty && !isAnchor {
+            return (canonicalSnifferLines(enable: sniffing), true,
+                    "replaced-uneditable")
+        }
+
+        // 块风格：子键层级 = 段内缩进键的最小缩进。嵌套 sniff.TLS
+        // 的 override-destination 等更深层键不误认成段级 enable。
+        var childIndent: Int? = nil
+        for line in sectionLines.dropFirst() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let indent = indentWidth(line)
+            if indent > 0 && indentedKey(line) != nil {
+                if childIndent == nil || indent < (childIndent ?? Int.max) {
+                    childIndent = indent
+                }
+            }
+        }
+        guard let level = childIndent else {
+            // 空段（sniffer: 后无子键）：整段换规范段。
+            return (canonicalSnifferLines(enable: sniffing), true,
+                    "replaced-uneditable")
+        }
+        var lines: [String] = []
+        var changed = false
+        var sawEnable = false
+        var sawSniff = false
+        for (offset, line) in sectionLines.enumerated() {
+            if offset > 0, indentWidth(line) == level,
+               let parsed = indentedKey(line) {
+                if parsed.key == "sniff" { sawSniff = true }
+                if parsed.key == "enable" {
+                    sawEnable = true
+                    if boolScalar(parsed.value) != sniffing {
+                        lines.append(
+                            String(repeating: " ", count: level)
+                            + "enable: " + (sniffing ? "true" : "false"))
+                        changed = true
+                        continue
+                    }
+                }
+            }
+            lines.append(line)
+        }
+        var action = "subscription-preserved"
+        if !sawEnable {
+            lines.insert(
+                String(repeating: " ", count: level)
+                    + "enable: " + (sniffing ? "true" : "false"),
+                at: 1)
+            changed = true
+        }
+        if sniffing && !sawSniff {
+            // 补规范协议表，插在段尾空行之前。
+            var insertAt = lines.count
+            while insertAt > 1
+                && lines[insertAt - 1]
+                    .trimmingCharacters(in: .whitespaces).isEmpty {
+                insertAt -= 1
+            }
+            let pad = String(repeating: " ", count: level)
+            let sniffLines = [
+                pad + "sniff:",
+                pad + "  HTTP:",
+                pad + "    ports: [\"80\", \"8080-8880\"]",
+                pad + "  TLS:",
+                pad + "    ports: [\"443\", \"8443\"]",
+                pad + "  QUIC:",
+                pad + "    ports: [\"443\", \"8443\"]",
+            ]
+            lines.insert(contentsOf: sniffLines, at: insertAt)
+            changed = true
+            action = "subscription+sniff-map"
+        }
+        return (lines, changed, action)
     }
 
     // MARK: 列表段解析（proxies / proxy-groups 共用）
@@ -1584,6 +1830,22 @@ enum ConfigSanitizer {
         result = result.replacingOccurrences(of: ", }", with: "}")
         result = result.replacingOccurrences(of: ", ,", with: ",")
         return result
+    }
+
+    /// 在 flow map 开头插入字段（调用方保证字段不存在）。
+    private static func insertFlowField(
+        _ text: String, field: String, rawValue: String
+    ) -> String {
+        guard let brace = text.firstIndex(of: "{") else { return text }
+        let after = text.index(after: brace)
+        let rest = String(text[after...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if rest == "}" || rest.isEmpty {
+            return "{"
+                + field + ": " + rawValue + "}"
+        }
+        return "{" + field + ": " + rawValue + ", "
+            + String(text[after...]).trimmingCharacters(in: .whitespaces)
     }
 
     private static func replaceFlowField(

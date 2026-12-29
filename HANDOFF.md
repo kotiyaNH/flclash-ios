@@ -1,5 +1,11 @@
 # HANDOFF
 
+## 2026-12-30 持续迭代第三批（待真机复验）
+- Dart：takeUsage 批次队列持久化去重（同 id 重放靠 DB、ack 只认队头、stop/reset 不丢批）、direct/node 分流（扩展 entries/分流总量/onlyProxy 探针/模式判定，无来源不编造）；日志级别别名折叠+按级过滤+去重按出现次数；connections 全字段安全映射；编辑器/MITM/Tailscale/按需连接/TUN 区 iOS 明说不支持，backend 不再假成功。
+- 隧道：sniffing 启动定版进 YAML sniffer.enable（热改明说重启）；fail-closed guard 提前下发网络设置、fallback 先 MATCH,REJECT；geo 四件套种子校验（MMDB 魔数+体积）缺失不崩。
+- workflow txt：geo sha256+大小钉版（上游只有滚动 latest，每日重建后须更新 env 钉值否则 geo 步真失败）、ASN.mmdb 打包（INCLUDE_ASN 可关）、验包改解 IPA 本体全扫（需浏览器整文件替换才生效）。
+- 验证：selfcheck 25/0/3；overlay 锚点上游副本实跑全命中；清洗 harness 25 断言、geo 校验 8 断言、验包仿真三雷全报。Dart/Swift 未本地全编译，CI 首编为准。
+
 ## 2026-12-30 持续迭代第二批（待真机复验）
 - Dart：applyConfig 真 compose（recipe.patch 全 op/condition、outbound 引用解析、file provider 内联、script 明说不支持不静默丢、失败回滚）；分享链接 decode/encode/convert（ss/vmess/vless/trojan/hy2/anytls 等）；start/stop/apply/patch/select 串行化；patch settings/mode 回读 confirmed 不符抛错回滚。
 - 原生：NE start 等真 connected、stop 等真 disconnected（超时/失败附 lastDisconnectError，stop 返回 map）；启停串行；本地网络权限真探针、openAppSettings 真跳；link 通道 + iOS 深链走 androidLinks。

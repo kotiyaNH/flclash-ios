@@ -70,7 +70,10 @@ JSON-RPC 口径（`crates/proto/src/registry.rs` 方法表、`crates/message` �
 5. apply 后、tun.start 前：`config.general` 探明核心字段 →
    `config.patch` 热应用启动 `mode`/`settings`（失败记 warning 进 status，
    不拦隧道；合并 patch 失败时模式单独重试）。
-6. `setTunnelNetworkSettings` 下发双栈默认路由 + DNS + MTU。
+6. fail-closed guard：参数解析完即 `setTunnelNetworkSettings` 下发双栈默认路由
+   + DNS + MTU，清洗/apply/patch 全在 guard 内，启动期流量进 utun 不直连；
+   fallback 先 `MATCH,REJECT` 兜底，空配置 fail-open 只作最后手段并明示。
+   `status.trafficGuard` 回读 guard 时刻/黑洞时长/fallback 形态。
 7. 取 utun fd 并 `dup` → `concord_adopt_fd` 得 handle →
    `tun.start {"source":{"kind":"inherited","handle":H},"mtu":1280,
    "address":["172.19.0.1/30","fdfe:dcba:9876::1/126"],
@@ -130,9 +133,9 @@ JSON-RPC 口径（`crates/proto/src/registry.rs` 方法表、`crates/message` �
 
 settings 可控字段：`ipv6`、`lan`/`allowLan`、`mode`、`logLevel`
 （silent/error/warning/info/debug）、`mixedPort`、`geoAutoUpdate`、
-`geoUpdateInterval`、`geoxUrl`；`sniff`/`sniffing` 与 `testUrl` 先探
-`config.general` 里核心实际字段（sniffing/sniffer.enable/sniff、
-options.testUrl/testUrl）再映射，探不到如实报错；未知字段仅当 general
+`geoUpdateInterval`、`geoxUrl`；`sniff`/`sniffing` 只在启动时定版进喂核心
+YAML 的 `sniffer.enable`（订阅段其余字段保留、无段注入规范段），热改明说
+改后重启隧道，不猜核心字段；`testUrl` 先探 `config.general` 再映射，探不到如实报错；未知字段仅当 general
 里有同名标量字段才透传；`externalController`/`secret`/`options`/内存上限
 等宿主自有项拒绝。任一不可控项整单回 error、不部分应用假装成功。
 布尔与数字严格区分（JSON 数字 1 不当 true）。

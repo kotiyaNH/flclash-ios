@@ -375,6 +375,119 @@ edit("lib/bootstrap.dart",
      "      return false;\n"
      "    }")
 
+
+# Dead-end features on iOS must say so instead of opening a
+# working-looking page whose actions silently do nothing:
+# MITM/Tailscale (tools), on-demand rules (general), desktop TUN
+# options (network; the working iOS equivalents live in the
+# exclude/DNS page), and the code editor (RustLib is not in the iOS
+# package, so its error must explain that, not leak a StateError).
+edit("lib/views/tools.dart",
+     "        const TailscaleEntry(),",
+     "        if (system.isIOS)\n"
+     "          const _IosUnsupportedItem(\n"
+     "            title: 'Tailscale',\n"
+     "            message: 'iOS 隧道扩展未集成 Tailscale，登录与组网在此不可用。',\n"
+     "          )\n"
+     "        else\n"
+     "          const TailscaleEntry(),")
+edit("lib/views/tools.dart",
+     "      const MitmSection(),",
+     "      if (system.isIOS)\n"
+     "        generateSection(\n"
+     "          title: 'MITM',\n"
+     "          items: const [\n"
+     "            _IosUnsupportedItem(\n"
+     "              title: 'MITM（HTTPS 解密）',\n"
+     "              message: 'iOS 隧道扩展未集成 MITM，证书生成、模块与抓包在此不可用，'\n"
+     "                  '开启也不会解密任何流量。',\n"
+     "            ),\n"
+     "          ],\n"
+     "        )\n"
+     "      else\n"
+     "        const MitmSection(),")
+tools = root / "lib/views/tools.dart"
+tools.write_text(tools.read_text() + """
+
+class _IosUnsupportedItem extends StatelessWidget {
+  const _IosUnsupportedItem({required this.title, required this.message});
+
+  final String title;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListItem.open(
+      title: Text(title),
+      subtitle: const Text('iOS 不支持'),
+      widget: IosUnsupportedView(title: title, message: message),
+    );
+  }
+}
+""")
+print("patched lib/views/tools.dart (IosUnsupportedItem)")
+
+edit("lib/views/config/general.dart",
+     "import 'package:fl_clash/views/config/on_demand.dart';",
+     "import 'package:fl_clash/views/config/on_demand.dart';\n"
+     "import 'package:fl_clash/views/ios_access.dart';")
+edit("lib/views/config/general.dart",
+     "      ListItem.open(\n"
+     "        title: Text(appLocalizations.onDemand),\n"
+     "        widget: const OnDemandView(),\n"
+     "      ),",
+     "      ListItem.open(\n"
+     "        title: Text(appLocalizations.onDemand),\n"
+     "        subtitle: system.isIOS ? const Text('iOS 不支持') : null,\n"
+     "        widget: system.isIOS\n"
+     "            ? const IosUnsupportedView(\n"
+     "                title: '按需连接',\n"
+     "                message: 'iOS 未接按需连接规则（NEOnDemandRule），'\n"
+     "                    '按 Wi-Fi 名称自动启停在此不可用，保存的规则不会生效。'\n"
+     "                    '请手动开关隧道，或用排除路由/域名绕过指定流量。',\n"
+     "              )\n"
+     "            : const OnDemandView(),\n"
+     "      ),")
+
+edit("lib/views/config/network.dart",
+     "import 'package:fl_clash/views/config/tun.dart';",
+     "import 'package:fl_clash/views/config/tun.dart';\n"
+     "import 'package:fl_clash/views/ios_access.dart';")
+edit("lib/views/config/network.dart",
+     "        TunSection(\n"
+     "          isDesktop: system.isDesktop,\n"
+     "          isLinux: system.isLinux,\n"
+     "          isWindows: system.isWindows,\n"
+     "        ),",
+     "        if (system.isIOS)\n"
+     "          generateSection(\n"
+     "            title: 'TUN',\n"
+     "            footer: '桌面 TUN 选项（严格路由、接口/UID 排除等）在 iOS 不生效；'\n"
+     "                'iOS 隧道由系统 Packet Tunnel 承载。',\n"
+     "            items: [\n"
+     "              ListItem.open(\n"
+     "                title: const Text('排除与 DNS（iOS）'),\n"
+     "                subtitle: const Text('排除路由、排除域名、DNS 模式与 MTU'),\n"
+     "                widget: const IosAccessView(),\n"
+     "              ),\n"
+     "            ],\n"
+     "          )\n"
+     "        else\n"
+     "          TunSection(\n"
+     "            isDesktop: system.isDesktop,\n"
+     "            isLinux: system.isLinux,\n"
+     "            isWindows: system.isWindows,\n"
+     "          ),")
+
+edit("lib/pages/editor_view.dart",
+     "      _initError = StateError('RustLib is not initialized');",
+     "      _initError = StateError(\n"
+     "        system.isIOS\n"
+     "            ? 'iOS 暂不支持内置编辑器：编辑核心未随 iOS 包提供，'\n"
+     "                  '配置请通过订阅更新或重新导入修改。'\n"
+     "            : 'RustLib is not initialized',\n"
+     "      );")
+
 if failures:
     print("\nFAILED anchors:")
     for f in failures:

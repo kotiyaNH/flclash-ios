@@ -139,3 +139,37 @@ class _IosAccessViewState extends m.State<IosAccessView> {
     );
   }
 }
+
+/// Explicit unsupported page for features with no iOS equivalent.
+/// Entries that would otherwise open a working-looking page whose
+/// actions silently do nothing (MITM, Tailscale, on-demand rules,
+/// desktop TUN options) land here instead, with the reason and the
+/// closest working alternative.
+class IosUnsupportedView extends m.StatelessWidget {
+  const IosUnsupportedView({
+    super.key,
+    required this.title,
+    required this.message,
+  });
+
+  final String title;
+  final String message;
+
+  @override
+  m.Widget build(m.BuildContext context) {
+    return m.Scaffold(
+      appBar: m.AppBar(title: m.Text(title)),
+      body: m.ListView(
+        padding: const m.EdgeInsets.all(16),
+        children: [
+          m.Text(
+            'iOS 不支持此功能',
+            style: m.Theme.of(context).textTheme.titleMedium,
+          ),
+          const m.SizedBox(height: 8),
+          m.Text(message),
+        ],
+      ),
+    );
+  }
+}

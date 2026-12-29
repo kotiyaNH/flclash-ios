@@ -23,13 +23,21 @@ import os
 ///   并入 fake-ip-filter 拿真实 IP；global/direct 模式不生效并警告)、
 ///   dnsMode(String fake-ip|redir-host|off，默认 fake-ip；off=不覆盖
 ///   订阅 dns 配置，不是关 DNS，劫持照常，订阅 dns 缺失/关闭时警告)。
-///   settings 内可带 logLevel(默认 warning)/sniffing(默认 false)。
+///   settings 内可带 logLevel(默认 warning)/sniffing(默认 false；
+///   sniffing 只在启动时定版进喂核心 YAML 的 sniffer.enable——上游
+///   config.patch 无此字段，热改 settings 命令明说须重启，不猜字段)。
 ///   mtu/workerThreads/excluded* 只在启动时生效，改后须重启隧道。
 ///   startTunnel options 同键兜底（selectedProxies/settings 需 plist 类型）。
 /// - 控制/状态/流量/日志/切节点/模式/连接/测速/设置经 sendProviderMessage
 ///   的 JSON 协议（见 handleAppMessage 契约表）。
-/// - 流量面：setTunnelNetworkSettings 建 utun，dup 出 fd 交 Concord 核心
-///   concord_adopt_fd，再以 tun.start {"kind":"inherited"} 让核心用户态栈接管。
+/// - 流量面：参数解析完立刻 setTunnelNetworkSettings 建 utun（默认路由
+///   双栈 + DNS 全匹配先行，fail-closed guard），核心启动/config.apply
+///   三级降级/patch 全在 guard 内进行，期间流量进 utun 排队/丢弃而非
+///   直连泄漏；之后 dup 出 fd 交 Concord 核心 concord_adopt_fd，再以
+///   tun.start {"kind":"inherited"} 让核心用户态栈接管。guard 之前
+///   （读配置/解析参数）与 stop/启动失败后系统移除路由的窗口扩展侧
+///   关不掉，靠主 App includeAllNetworks/on-demand 收窄，status.
+///   trafficGuard 与启动日志如实记。
 /// - 扩展内存约 50MB 上限：核心 worker 自动按核数封顶 4（见 resolveWorkerThreads），
 ///   内存看门狗仍 44MiB / 余量 6MiB 不动，宿主侧所有缓存都设上限。
 /// - 启动可观测：每阶段打点（StartStage）+ 落盘面包屑 startup-state.json，
@@ -37,9 +45,11 @@ import os
 ///   拿不到扩展日志也能从系统错误与 status 看到卡在哪一步、为什么。
 /// - 配置容错：订阅 YAML 先经 ConfigSanitizer 一级清洗；config.apply 三级
 ///   降级（带 selection → 无 selection → aggressive 清洗），仍失败则
-///   fallback 空配置保活隧道（错误全文进 status.lastError/warnings 明示，
-///   不再整隧道立即停止且原因不可见）。注意 fallback 空配置下流量按核心
-///   默认规则走，用户须从 lastError 知晓代理未生效。
+///   fallback 保活隧道（错误全文进 status.lastError/warnings 明示，
+///   不再整隧道立即停止且原因不可见）：先以 MATCH,REJECT 兜底配置
+///   fail-closed 保活（流量拒绝而非直连），连它都 apply 不了才落核心
+///   fallback 空配置并明示 fail-open（流量直连，status.trafficGuard
+///   标 empty-fail-open）。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     // MARK: 与核心 TUN 栈对齐的网络参数
     //
@@ -169,6 +179,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var dnsEnhancedMode: String?
     /// 本次启动请求的 dnsMode（fake-ip/redir-host/off，status 回读）。
     private var currentDNSMode = "fake-ip"
+    /// 本次启动定版的 sniffing（已落 YAML sniffer.enable，status 回读；
+    /// 热改不生效，须重启，见 handleSettings）。
+    private var currentSniffing = false
+    /// fail-closed guard 生效时刻（setTunnelNetworkSettings 完成）；
+    /// 与 startedAt 之差即黑洞窗口时长，status.trafficGuard 回读。
+    private var networkGuardAt: Date?
+    /// fallback 保活形态：nil=未 fallback，true=MATCH,REJECT
+    /// fail-closed，false=核心空配置 fail-open（流量直连）。
+    private var fallbackFailClosed: Bool?
+    /// geo 种子状态（文件名→existing/seeded/missing/invalid-removed/
+    /// seed-invalid/copy-failed，status.geoSeeds 回读）。
+    private var geoSeedStatus: [String: String] = [:]
     private var startedAt: Date? {
         didSet {
             startedAtText = startedAt.map {
@@ -303,26 +325,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             configValue("excludedDomains") ?? startupSettings["excludedDomains"])
         let dnsModeResult = Self.resolveDNSMode(
             configValue("dnsMode") ?? startupSettings["dnsMode"])
-        // logLevel/sniffing 默认值在此定版并写回 startupSettings，启动 patch
+        // logLevel 默认值在此定版并写回 startupSettings，启动 patch
         // 统一应用：未传 logLevel 用 warning（覆盖订阅里的 info/debug 刷屏），
         // 未传 sniffing 用 false——fake-ip/redir-host 已有 IP→域名映射，
         // 嗅探只剩 DoH/直连 IP 场景，逐连接解析首包（parse-destination 还
         // 可能多一次解析往返）不值默认开；显式传 true 仍尊重。
         let logLevelResult = Self.resolveLogLevel(startupSettings["logLevel"])
         startupSettings["logLevel"] = logLevelResult.level
+        // sniffing 在此定版为 Bool，落点是喂核心 YAML 的 sniffer.enable
+        // （ConfigSanitizer.process 的 sniffing 参数，开/关都写明）；
+        // 上游 config.patch 没有 sniffing/sniffer 字段，故从
+        // startupSettings 摘掉，启动 patch 不再探 general 猜字段。
         var sniffingNote: String?
+        let sniffingEnabled: Bool
         if let rawSniff = startupSettings["sniffing"] ?? startupSettings["sniff"] {
-            if Self.boolValue(rawSniff) == nil {
-                startupSettings["sniffing"] = false
+            if let parsed = Self.boolValue(rawSniff) {
+                sniffingEnabled = parsed
+            } else {
+                sniffingEnabled = false
                 sniffingNote = "settings.sniffing 不是布尔值，已按默认关处理"
             }
         } else {
-            startupSettings["sniffing"] = false
+            sniffingEnabled = false
         }
-        // mtu/workerThreads/excluded* 不是核心 patch 项，从 settings 里摘掉，
-        // 免得启动 patch 把它们当未知键刷 warning。
+        // mtu/workerThreads/excluded*/sniffing 不是核心 patch 项，从
+        // settings 里摘掉，免得启动 patch 把它们当未知键刷 warning。
         for key in ["mtu", "workerThreads", "excludedRoutes", "excludedDomains",
-                    "dnsMode"] {
+                    "dnsMode", "sniffing", "sniff"] {
             startupSettings.removeValue(forKey: key)
         }
         stateLock.lock()
@@ -332,6 +361,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         currentExcludedRoutes = routesResult.routes
         currentExcludedDomainCount = domainsResult.domains.count
         currentDNSMode = dnsModeResult.mode
+        currentSniffing = sniffingEnabled
         stateLock.unlock()
         for note in [mtuResult.note, workerResult.note, logLevelResult.note,
                      sniffingNote, routesResult.note, domainsResult.note,
@@ -342,9 +372,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         appendStartupLine("性能参数：MTU \(mtuResult.mtu)，worker 请求 "
             + "\(workerResult.threads)（\(workerResult.source)），日志 "
             + "\(logLevelResult.level)，嗅探 "
-            + "\(Self.boolValue(startupSettings["sniffing"]) == true ? "开" : "关")，"
+            + "\(sniffingEnabled ? "开" : "关")（落 YAML sniffer.enable），"
             + "排除路由 \(routesResult.routes.count) 条，排除域名 "
             + "\(domainsResult.domains.count) 条，DNS 模式 \(dnsModeResult.mode)")
+
+        // fail-closed guard 先行：参数一解析完就下发系统网络设置
+        // （双栈默认路由 + DNS 全匹配指向隧道），后面的 YAML 改写/清洗、
+        // geo 拷贝、核心启动、config.apply 三级降级、启动 patch 全在
+        // guard 内进行——期间流量进 utun 排队/丢弃、DNS 查询等核心
+        // dns_hijack，不再像旧顺序（apply 完才下发设置）那样在整个
+        // 启动期直连泄漏。核心自身出站 socket 在 NE 扩展里天然不进
+        // 隧道，provider/geo 拉取不受 guard 影响。guard 之前的读配置/
+        // 解析参数窗口（毫秒级）与 excludedRoutes 显式排除网段是仅剩
+        // 的直连面，前者靠主 App includeAllNetworks 收窄，后者是用户
+        // 显式配置、启动日志与 status 计数明示。
+        mark(.networkSettings)
+        try await setTunnelNetworkSettings(makeNetworkSettings(
+            mtu: mtuResult.mtu, excludedRoutes: routesResult.routes))
+        stateLock.lock()
+        networkGuardAt = Date()
+        stateLock.unlock()
+        appendStartupLine("fail-closed guard 已生效：双栈默认路由 + DNS "
+            + "全匹配已下发，tun.start 前流量进隧道排队/丢弃不直连"
+            + (routesResult.routes.isEmpty ? ""
+               : "；excludedRoutes 的 \(routesResult.routes.count) 条网段"
+                 + "按显式配置绕过隧道直连"))
+        if startupMode == "direct" {
+            addWarning("当前为 direct 模式：流量经隧道后按直连出站"
+                + "（用户显式选择，非泄漏窗口），切回 rule/global 后走代理")
+        }
 
         // excludedDomains 注入 DIRECT 规则（置于 rules 最前，先于订阅规则
         // 命中）。选核心规则而非 NE DNS 排除：NEDNSSettings.matchDomains
@@ -402,7 +458,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         // 一级清洗：删冲突段/端口归零/重名去重/PROCESS 规则等，节点不按类型过滤。
-        let sanitized = ConfigSanitizer.process(effectiveYAML)
+        let sanitized = ConfigSanitizer.process(
+            effectiveYAML, sniffing: sniffingEnabled)
+        if sanitized.report.snifferAction == "unparsed-unchanged" {
+            addWarning("订阅 YAML 无法切段，sniffing=\(sniffingEnabled) "
+                + "未能定版进 sniffer 段，嗅探实际状态以订阅原文为准")
+        }
         // DNS 诊断：劫持路径（NE DNS→utun→核心 dns_hijack）本身无额外
         // 往返；fake-ip 时核心本地即答、真实解析延后到连接时按策略走，
         // redir-host/未配 dns 时要等上游解析才回包，是首包延迟大头。
@@ -487,7 +548,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         mark(.configApply)
         await applyConfigWithFallback(
             home: home, profileFile: profileFile,
-            originalYAML: fallbackYAML, levelOne: sanitized, selection: startupSelection
+            originalYAML: fallbackYAML, levelOne: sanitized,
+            selection: startupSelection, sniffing: sniffingEnabled
         )
 
         // 6. 启动期 mode/settings 热应用，逐项应用：未知键（如
@@ -496,8 +558,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         mark(.startupPatch)
         let general = await fetchGeneral()
         var patchItems: [(key: String, patch: [String: Any])] = []
+        stateLock.lock()
+        let inFallback = fallbackFailClosed != nil
+        stateLock.unlock()
         if let startupMode {
-            patchItems.append((key: "mode", patch: ["mode": startupMode]))
+            if inFallback {
+                // fallback 保活中 patch mode=direct/global 会绕过
+                // MATCH,REJECT 兜底规则（或在空配置上直连），跳过并明说；
+                // 配置修好重启后 mode 照常生效。
+                addWarning("配置已 fallback 保活，启动 mode=\(startupMode) "
+                    + "暂不应用（防绕过兜底拒绝规则直连），修好订阅重启后生效")
+            } else {
+                patchItems.append((key: "mode", patch: ["mode": startupMode]))
+            }
         }
         do {
             let built = Self.buildSettingsPatchItems(startupSettings, general: general)
@@ -518,11 +591,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             _ = await fetchGeneral()
         }
 
-        // 7. 下发系统网络设置（默认路由 + DNS 全匹配 + MTU，IPv4/IPv6 双栈）。
-        mark(.networkSettings)
-        try await setTunnelNetworkSettings(makeNetworkSettings(mtu: mtuResult.mtu, excludedRoutes: routesResult.routes))
-        core.appendLog("setTunnelNetworkSettings 完成")
-
+        // 7. 网络设置已在 guard 阶段下发（见上），此处直接拿 fd。
         // 8. 拿 utun fd：packetFlow 的 socket.fileDescriptor 是业界通行做法
         //    （WireGuard/sing-box 同款 KVC）。fd 所有权归 packetFlow，必须 dup
         //    一份再交核心——concord_adopt_fd 接管并负责关闭交过去的那份。
@@ -593,14 +662,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// config.apply 三级降级 + fallback 保活。永不抛错：
-    /// 任一级成功即返回；全失败则 fallback 空配置并把错误全文存
-    /// lastError/startupWarnings，调用方继续建隧道。
+    /// 任一级成功即返回；全失败则 fallback 保活（先 MATCH,REJECT
+    /// fail-closed，见 applyFallback）并把错误全文存
+    /// lastError/startupWarnings，调用方继续建隧道。整个降级过程在
+    /// fail-closed guard 内（网络设置已先行下发），重试期间流量进
+    /// utun 排队/丢弃，不直连泄漏。
     /// 超时特殊处理：超时已发 $/cancel，但 serial 队列可能仍被占，
     /// 不再排队后续 whole apply，直接走 fallback，避免队列堵死。
     private func applyConfigWithFallback(
         home: URL, profileFile: URL,
         originalYAML: String, levelOne: SanitizedConfig,
-        selection: [String: String]
+        selection: [String: String], sniffing: Bool
     ) async {
         var applyErrors: [String] = []
 
@@ -626,7 +698,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         func noteFailure(level: Int, error: Error) {
             // 中间级失败只进启动日志/warnings，不写 lastError：
-            // lastError 专表 fallback 空配置保活，主 App 据此判定
+            // lastError 专表 fallback 保活，主 App 据此判定
             // 「已连接但配置被拒绝」，降级成功时不能误报。
             let text = "第 \(level) 级 config.apply 失败：\(error.localizedDescription)"
             applyErrors.append(text)
@@ -658,7 +730,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } catch {
             noteFailure(level: 1, error: error)
             if let concordError = error as? ConcordError, concordError.isTimeout {
-                await applyFallback(applyErrors: applyErrors)
+                await applyFallback(home: home, applyErrors: applyErrors)
                 return
             }
         }
@@ -677,14 +749,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             } catch {
                 noteFailure(level: 2, error: error)
                 if let concordError = error as? ConcordError, concordError.isTimeout {
-                    await applyFallback(applyErrors: applyErrors)
+                    await applyFallback(home: home, applyErrors: applyErrors)
                     return
                 }
             }
         }
 
         // ③ aggressive 清洗（删 providers/RULE-SET/未知类型节点/use 组）
-        let aggressive = ConfigSanitizer.process(originalYAML, aggressive: true)
+        let aggressive = ConfigSanitizer.process(
+            originalYAML, aggressive: true, sniffing: sniffing)
         appendStartupLine("配置清洗（aggressive）：\(aggressive.report.summary)")
         appendStartupLine(aggressive.report.diagnosticText)
         let aggressiveFile = home.appendingPathComponent("profile-aggressive.yaml")
@@ -708,33 +781,81 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             noteFailure(level: 3, error: error)
         }
 
-        // 仍失败：fallback 空配置保活。
-        await applyFallback(applyErrors: applyErrors)
+        // 仍失败：fallback 保活（fail-closed 优先）。
+        await applyFallback(home: home, applyErrors: applyErrors)
     }
 
-    /// fallback 空配置保活：隧道照常建立，错误全文留 lastError/warnings。
-    /// fallback 本身失败/超时也不抛错——继续 tun.start 由其成败定生死，
-    /// 避免 serial 队列里再叠一层等待。
-    private func applyFallback(applyErrors: [String]) async {
-        let reason = String(applyErrors.joined(separator: "；").prefix(500))
+    /// fallback 保活：隧道照常建立，错误全文留 lastError/warnings。
+    /// fail-closed 优先：先 apply 一份 MATCH,REJECT 兜底配置，流量被
+    /// 拒绝而非按空配置默认直连（旧口径是核心 fallback 空配置，等于
+    /// 代理未生效时全流量直连泄漏且无期限）。连兜底配置都 apply
+    /// 不了（核心状态异常）才落核心 fallback 空配置，并明示
+    /// fail-open。两者都失败也不抛错——继续 tun.start 由其成败定
+    /// 生死，避免 serial 队列里再叠一层等待；此时核心里可能仍是
+    /// 上一份配置或空配置，status.trafficGuard 按 fail-open 标。
+    private func applyFallback(home: URL, applyErrors: [String]) async {
+        var failClosed = false
+        let rejectYAML = """
+            mode: rule
+            ipv6: true
+            log-level: warning
+            allow-lan: false
+            sniffer:
+              enable: false
+            dns:
+              enable: true
+              enhanced-mode: fake-ip
+              fake-ip-range: 198.18.0.1/16
+            rules:
+              - MATCH,REJECT
+            """
+        let rejectFile = home.appendingPathComponent("profile-fallback-reject.yaml")
         do {
+            try rejectYAML.write(to: rejectFile, atomically: true, encoding: .utf8)
             let applied = try await core.call(
                 method: "config.apply",
-                params: ["source": ["fallback": ["reason": reason]]],
+                params: ["source": ["whole": ["path": rejectFile.path]]],
                 timeout: 20
             )
             let text = String(data: applied, encoding: .utf8) ?? "{}"
-            core.appendLog("config.apply fallback 空配置完成：\(String(text.prefix(500)))")
+            core.appendLog("config.apply fallback MATCH,REJECT 兜底完成："
+                + "\(String(text.prefix(500)))")
+            failClosed = true
         } catch {
-            appendStartupLine("config.apply fallback 也失败（继续建隧道）：\(error.localizedDescription)")
+            appendStartupLine("fallback MATCH,REJECT 兜底 apply 失败"
+                + "（\(error.localizedDescription)），落核心空配置")
+            let reason = String(applyErrors.joined(separator: "；").prefix(500))
+            do {
+                let applied = try await core.call(
+                    method: "config.apply",
+                    params: ["source": ["fallback": ["reason": reason]]],
+                    timeout: 20
+                )
+                let text = String(data: applied, encoding: .utf8) ?? "{}"
+                core.appendLog("config.apply fallback 空配置完成："
+                    + "\(String(text.prefix(500)))")
+            } catch {
+                appendStartupLine("config.apply fallback 也失败（继续建隧道）："
+                    + "\(error.localizedDescription)")
+            }
         }
         stateLock.lock()
         appliedLevel = 0
+        fallbackFailClosed = failClosed
         lastError = applyErrors.joined(separator: "\n")
         lastErrorStage = StartStage.configApply.rawValue
         stateLock.unlock()
-        addWarning("订阅配置未能应用，隧道已以空配置保活（代理未生效）："
-            + applyErrors.joined(separator: "；"))
+        if failClosed {
+            addWarning("订阅配置未能应用，隧道已以 MATCH,REJECT 兜底配置"
+                + "保活（fail-closed：流量被拒绝而非直连，代理未生效，"
+                + "修好订阅后重启）："
+                + applyErrors.joined(separator: "；"))
+        } else {
+            addWarning("订阅配置未能应用且兜底拒绝配置也未生效，隧道已以"
+                + "空配置保活（fail-open：流量将直连泄漏，代理未生效，"
+                + "请尽快修好订阅重启或手动断开）："
+                + applyErrors.joined(separator: "；"))
+        }
         persistBreadcrumb(failed: false)
     }
 
@@ -828,43 +949,171 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return (openCount, hits)
     }
 
+    /// geo 种子规格：CI 把 Country.mmdb / GeoSite.dat / ASN.mmdb
+    /// （INCLUDE_ASN 控制，见 app-ios workflow）平铺进 appex 根，
+    /// 首启拷进 home（核心从 home 根读，文件名口径见
+    /// docs/concord-ios-api.md：ASN 只认 ASN.mmdb，MMDB 认
+    /// geoip.metadb/Country.mmdb 等，GeoSite 认 GeoSite.dat）。
+    private struct GeoSeed {
+        var fileName: String
+        var isMMDB: Bool
+        /// 缺失是否进 warnings（Country/GeoSite 缺失相关规则整片
+        /// 失效须可见；ASN 只服务 IP-ASN 且 CI 可关打包，缺失只记
+        /// 启动行；geoip.metadb 是 Country 的替代名，缺失不报）。
+        var warnWhenMissing: Bool
+        var missingNote: String
+    }
+
+    private static let geoSeeds: [GeoSeed] = [
+        GeoSeed(fileName: "Country.mmdb", isMMDB: true,
+                warnWhenMissing: true,
+                missingNote: "GEOIP 规则可能失效（核心或按 geox-url 后台自下载）"),
+        GeoSeed(fileName: "GeoSite.dat", isMMDB: false,
+                warnWhenMissing: true,
+                missingNote: "GEOSITE 规则可能失效（核心或按 geox-url 后台自下载）"),
+        GeoSeed(fileName: "ASN.mmdb", isMMDB: true,
+                warnWhenMissing: false,
+                missingNote: "IP-ASN 规则暂不命中（核心或按 geox-url 后台自下载）"),
+        GeoSeed(fileName: "geoip.metadb", isMMDB: true,
+                warnWhenMissing: false,
+                missingNote: "无 metadb 种子（有 Country.mmdb 时不影响 GEOIP）"),
+    ]
+
+    /// geo 文件校验：体积下限 + MMDB 元数据魔数
+    /// （\xab\xcd\xefMaxMind.com，MaxMind DB 格式的 metadata 标记，
+    /// 位于文件尾部 128KiB 内，只读尾部不全量载入——ASN 约 9MB，
+    /// 扩展内存上限内不能整读）。GeoSite.dat 是 protobuf 无魔数，
+    /// 只能验体积，截断但体积过线的损坏验不出，靠核心 apply 时报。
+    /// 校验不过的文件宁可不用：核心看到损坏文件可能整份拒配置，
+    /// 缺失时反而会按 geox-url 自下载。
+    private static func validateGeoFile(
+        _ url: URL, isMMDB: Bool
+    ) -> (ok: Bool, bytes: Int64, reason: String) {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+            return (false, 0, "不存在")
+        }
+        if isDirectory.boolValue {
+            return (false, 0, "是目录不是文件")
+        }
+        let size = ((try? fm.attributesOfItem(atPath: url.path))?[.size]
+            as? NSNumber)?.int64Value ?? 0
+        // CI 供数下限 1MB（fetch 的 min size），这里取 100KB 宽松线：
+        // 挡 0 字节残留/HTML 错误页/明显截断，不误杀未来更小的库。
+        if size < 100_000 {
+            return (false, size, "体积异常（\(size) 字节）")
+        }
+        if isMMDB {
+            let marker: [UInt8] = [0xAB, 0xCD, 0xEF]
+                + Array("MaxMind.com".utf8)
+            guard let handle = try? FileHandle(forReadingFrom: url) else {
+                return (false, size, "无法打开读取")
+            }
+            defer { try? handle.close() }
+            let tailLength = min(size, 128 * 1024)
+            do {
+                try handle.seek(toOffset: UInt64(size - tailLength))
+                let tail = try handle.read(upToCount: Int(tailLength)) ?? Data()
+                if tail.range(of: Data(marker)) == nil {
+                    return (false, size, "尾部无 MMDB 元数据魔数（疑似损坏/截断）")
+                }
+            } catch {
+                return (false, size, "读取尾部失败：\(error.localizedDescription)")
+            }
+        }
+        return (true, size, "")
+    }
+
     private func prepareHome() throws -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let home = base.appendingPathComponent("concord-home", isDirectory: true)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        // geo 种子：CI 把 Country.mmdb / GeoSite.dat 平铺进 appex 根，
-        // 首启拷进 home（核心从 home 根读），已存在且非空不覆盖（保留核心
-        // 自更新的）；0 字节残留（上次拷贝被杀）必须重拷，否则核心读到空文件。
-        // 拷贝走临时文件 + move，失败记 warning 不静默（geo 缺失会让
-        // GEOIP/GEOSITE 规则整片失效，必须可见）。
-        for seed in ["Country.mmdb", "GeoSite.dat", "ASN.mmdb", "geoip.metadb"] {
-            let dest = home.appendingPathComponent(seed)
-            if let size = (try? FileManager.default.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber,
-               size.int64Value > 0 {
+        // geo 种子拷贝/校验，缺失或损坏一律不崩、不拦启动，只记
+        // warning/启动行 + status.geoSeeds：
+        // - home 已有且校验过：保留（可能是核心自更新的更新版本，
+        //   不拿包内旧种子覆盖）。
+        // - home 已有但损坏（0 字节残留/截断/魔数不对）：有合格种子
+        //   就原子替换；没有就删掉损坏文件，让核心能自下载，而不是
+        //   抱着损坏文件整份拒配置。
+        // - home 没有：包内种子校验过才拷（临时文件 + 校验 + move），
+        //   种子本身损坏不拷；包内也没有则记 missing 明示。
+        var seedStatus: [String: String] = [:]
+        for seed in Self.geoSeeds {
+            let dest = home.appendingPathComponent(seed.fileName)
+            let destCheck = Self.validateGeoFile(dest, isMMDB: seed.isMMDB)
+            if destCheck.ok {
+                seedStatus[seed.fileName] = "existing(\(destCheck.bytes))"
                 continue
             }
-            let name = (seed as NSString).deletingPathExtension
-            let ext = (seed as NSString).pathExtension
-            guard let src = Bundle.main.url(forResource: name, withExtension: ext) else {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    addWarning("geo 种子 \(seed) 为 0 字节且包内无种子可重拷，相关规则可能失效")
+            let destExists = FileManager.default.fileExists(atPath: dest.path)
+            let name = (seed.fileName as NSString).deletingPathExtension
+            let ext = (seed.fileName as NSString).pathExtension
+            let src = Bundle.main.url(forResource: name, withExtension: ext)
+            let srcCheck = src.map { Self.validateGeoFile($0, isMMDB: seed.isMMDB) }
+            guard let src, let srcCheck, srcCheck.ok else {
+                if destExists {
+                    // 损坏存量 + 无合格种子：删损坏文件给核心自下载让路。
+                    // 目录形态不删（来历不明，删了可能误删别的东西）。
+                    var isDirectory: ObjCBool = false
+                    _ = FileManager.default.fileExists(
+                        atPath: dest.path, isDirectory: &isDirectory)
+                    if !isDirectory.boolValue {
+                        try? FileManager.default.removeItem(at: dest)
+                    }
+                    seedStatus[seed.fileName] = "invalid-removed"
+                    addWarning("geo \(seed.fileName) 存量损坏（\(destCheck.reason)）"
+                        + "且包内无合格种子，已移除损坏文件，\(seed.missingNote)")
+                } else if src != nil {
+                    seedStatus[seed.fileName] = "seed-invalid"
+                    addWarning("geo 种子 \(seed.fileName) 校验不过"
+                        + "（\(srcCheck?.reason ?? "未知")），未拷入 home，"
+                        + seed.missingNote)
+                } else {
+                    seedStatus[seed.fileName] = "missing"
+                    if seed.warnWhenMissing {
+                        addWarning("geo \(seed.fileName) 包内无种子且 home 无存量，"
+                            + seed.missingNote)
+                    } else if seed.fileName == "ASN.mmdb" {
+                        appendStartupLine("geo ASN.mmdb 无种子（CI 未打包或"
+                            + "INCLUDE_ASN 关），\(seed.missingNote)")
+                    }
                 }
                 continue
             }
-            let temp = home.appendingPathComponent(seed + ".tmp-" + UUID().uuidString)
+            let temp = home.appendingPathComponent(
+                seed.fileName + ".tmp-" + UUID().uuidString)
             do {
                 try FileManager.default.copyItem(at: src, to: temp)
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
+                let tempCheck = Self.validateGeoFile(temp, isMMDB: seed.isMMDB)
+                guard tempCheck.ok else {
+                    throw NSError(
+                        domain: "com.lalve.livecontainer.tunnel.geo", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "拷贝后校验不过（\(tempCheck.reason)）"])
                 }
-                try FileManager.default.moveItem(at: temp, to: dest)
-                core.appendLog("geo 种子 \(seed) 已拷入 home")
+                if destExists {
+                    _ = try FileManager.default.replaceItemAt(dest, withItemAt: temp)
+                } else {
+                    try FileManager.default.moveItem(at: temp, to: dest)
+                }
+                seedStatus[seed.fileName] = "seeded(\(tempCheck.bytes))"
+                core.appendLog("geo 种子 \(seed.fileName) 已拷入 home"
+                    + "（\(tempCheck.bytes) 字节，校验过）")
             } catch {
                 try? FileManager.default.removeItem(at: temp)
-                addWarning("geo 种子 \(seed) 拷贝失败：\(error.localizedDescription)")
+                seedStatus[seed.fileName] = "copy-failed"
+                addWarning("geo 种子 \(seed.fileName) 拷贝失败："
+                    + "\(error.localizedDescription)，\(seed.missingNote)")
             }
         }
+        stateLock.lock()
+        geoSeedStatus = seedStatus
+        stateLock.unlock()
+        appendStartupLine("geo 种子状态："
+            + Self.geoSeeds.map { "\($0.fileName)=\(seedStatus[$0.fileName] ?? "?")" }
+                .joined(separator: "，"))
         return home
     }
 
@@ -909,6 +1158,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         currentExcludedDomainCount = 0
         dnsEnhancedMode = nil
         currentDNSMode = "fake-ip"
+        currentSniffing = false
+        networkGuardAt = nil
+        fallbackFailClosed = nil
+        geoSeedStatus = [:]
         streamDiag = [:]
         streamRetryCounts = [:]
         stateLock.unlock()
@@ -1046,6 +1299,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func cleanupAfterFailedStart() {
         // 不清 lastError/startupLines/currentStage：失败原因须留给 status/logs。
+        // 启动失败后系统移除 guard 路由，流量恢复直连（fail-open）：
+        // 扩展侧无 kill-switch 可留，收窄靠主 App includeAllNetworks/
+        // on-demand，此处记日志明示，不假装仍受保护。
+        stateLock.lock()
+        let guardWasUp = networkGuardAt != nil
+        stateLock.unlock()
+        if guardWasUp {
+            core.appendLog("启动失败，系统将移除隧道路由，流量恢复直连"
+                + "（fail-open 至下次启动 guard 生效）")
+        }
         stopMonitors()
         stateLock.lock()
         generation += 1 // 作废流回调与待重订任务，失败后不再自动重订
@@ -1553,7 +1816,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        core.appendLog("stopTunnel（reason rawValue=\(reason.rawValue)）")
+        core.appendLog("stopTunnel（reason rawValue=\(reason.rawValue)）；"
+            + "系统移除路由后流量直连（fail-open 窗口至下次启动 guard "
+            + "生效，扩展侧无法保留 kill-switch）")
         stopMonitors()
         stateLock.lock()
         generation += 1 // 作废一切流回调与待重订任务
@@ -1899,6 +2164,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             result["confirmed"] = false
         }
+        stateLock.lock()
+        let fallback = fallbackFailClosed
+        stateLock.unlock()
+        if fallback != nil && mode != "rule" {
+            // fallback 保活中切 direct/global 会绕过 MATCH,REJECT
+            // 兜底（或在空配置上直连）。用户显式操作不拦，但明说。
+            let note = "当前配置 fallback 保活中，切 \(mode) 模式将绕过"
+                + "兜底拒绝规则，流量可能直连；修好订阅重启后恢复"
+            result["warning"] = note
+            addWarning(note)
+        }
         core.appendLog("mode 切换完成：\(result["mode"] ?? mode)"
             + " confirmed=\(result["confirmed"] ?? false)")
         return result
@@ -1967,7 +2243,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         // 回读核心真值确认；读不到就回请求值并标 confirmed=false，不假装已确认。
         if let refreshed = await fetchGeneral() {
-            result["settings"] = Self.settingsFromGeneral(refreshed)
+            var refreshedSettings = Self.settingsFromGeneral(refreshed)
+            stateLock.lock()
+            refreshedSettings["sniffing"] = currentSniffing
+            refreshedSettings["sniff"] = currentSniffing
+            stateLock.unlock()
+            result["settings"] = refreshedSettings
             result["confirmed"] = true
         } else {
             result["settings"] = fields
@@ -1977,7 +2258,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// settings 字段 → 逐项 config.patch 参数。只映射文档明确可控项；
-    /// sniff 等字段名不明的，先探 config.general 里核心实际字段再映射。
+    /// sniffing 上游 config.patch 无此字段（只落启动 YAML 的
+    /// sniffer.enable），热改明说须重启，不探 general 猜字段。
     /// 未知键：general 顶层或 options 里确有同名字段且为标量才透传，
     /// 否则跳过并记入 skipped（unifiedDelay/tcpConcurrent 走此路，
     /// 核心不支持时不拖垮整批）。宿主自有项（externalController/secret/
@@ -2010,16 +2292,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     skipped.append("settings.\(key) 需要布尔值，已跳过")
                 }
             case "sniff", "sniffing":
-                if let flag = boolValue(value) {
-                    if boolValue(generalDict["sniffing"]) != nil {
-                        items.append((key: key, patch: ["sniffing": flag]))
-                    } else if generalDict["sniffer"] is [String: Any] {
-                        items.append((key: key, patch: ["sniffer": ["enable": flag]]))
-                    } else if boolValue(generalDict["sniff"]) != nil {
-                        items.append((key: key, patch: ["sniff": flag]))
-                    } else {
-                        skipped.append("settings.\(key) 核心字段未知，已跳过")
-                    }
+                if boolValue(value) != nil {
+                    // 定版：嗅探只在启动时落 YAML sniffer.enable，
+                    // config.patch 无此字段，热改不生效、须重启隧道。
+                    skipped.append("settings.\(key) 只在启动时落 YAML "
+                        + "sniffer.enable 生效，改后重启隧道")
                 } else {
                     skipped.append("settings.\(key) 需要布尔值，已跳过")
                 }
@@ -2415,7 +2692,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let mode = Self.modeFromGeneral(object) {
             currentMode = mode
         }
-        let settings = Self.settingsFromGeneral(object)
+        var settings = Self.settingsFromGeneral(object)
+        // sniffing 不在 config.general 里（patch 无此字段），回读
+        // 启动时定版进 YAML 的值，不让主 App 以为热改已生效。
+        settings["sniffing"] = currentSniffing
+        settings["sniff"] = currentSniffing
         if !settings.isEmpty {
             currentSettings = settings
         }
@@ -2443,6 +2724,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// general → settings 命令响应口径（allowLan 同时以 lan 别名带出）。
+    /// sniffing 一般不在 general 里，由调用方注入启动定版值；这里
+    /// 保留 general 自带时的透传，防核心未来加字段时读不到。
     private static func settingsFromGeneral(_ object: [String: Any]) -> [String: Any] {
         let body = generalBody(object)
         var settings: [String: Any] = [:]
@@ -2490,6 +2773,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             status["workerThreads"] = effective
         }
         status["dnsMode"] = currentDNSMode
+        status["sniffing"] = currentSniffing
+        if !geoSeedStatus.isEmpty {
+            status["geoSeeds"] = geoSeedStatus
+        }
+        // 流量保护面诊断：guard 何时生效、黑洞窗口多长、fallback
+        // 是 fail-closed 还是 fail-open、显式排除网段几条。主 App
+        // 据此能分辨「已连接但直连泄漏」与正常保护。
+        var trafficGuard: [String: Any] = [
+            "excludedRouteCount": currentExcludedRoutes.count,
+            "fallback": fallbackFailClosed.map {
+                $0 ? "reject-fail-closed" : "empty-fail-open"
+            } ?? "none",
+        ]
+        if let networkGuardAt {
+            trafficGuard["networkSettingsAt"] =
+                ISO8601DateFormatter().string(from: networkGuardAt)
+            let guardEnd = startedAt ?? Date()
+            trafficGuard["blackholeMs"] = max(
+                0, Int(guardEnd.timeIntervalSince(networkGuardAt) * 1000))
+        }
+        status["trafficGuard"] = trafficGuard
         if let dnsEnhancedMode {
             status["dnsEnhancedMode"] = dnsEnhancedMode
         }

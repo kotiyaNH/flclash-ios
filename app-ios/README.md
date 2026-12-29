@@ -32,3 +32,19 @@ Packet Tunnel 扩展（prototype/Tunnel，Concord 核心钉 7305c410）。
 - 已知缺口：Tailscale 不可用；每应用排除需 MDM（用路由/域名等价）；
   MITM/出口 IP 探测/分享链接编解码等核心离线方法暂桩；配置热应用
   等于重启隧道。
+
+## geo 钉版 / ASN / 验包
+
+- geo 三件套进 appex 根、首启拷进核心 home：`Country.mmdb`（GEOIP）、
+  `GeoSite.dat`（GEOSITE）、`ASN.mmdb`（只服务 IP-ASN 规则，约
+  8.7 MiB；缺失不阻塞启动、核心后台自下载）。
+- 上游 MetaCubeX/meta-rules-dat 只有滚动 `latest`、无版本 tag，
+  workflow 按 sha256+精确大小钉版（env 的 `GEO_*_SHA256/SIZE`，
+  钉 2026-12-29 构建）。上游每日重建后 geo 步会真失败并打印新
+  哈希：确认后更新 env 钉版值再重跑；临时放行改
+  `GEO_STRICT_PIN=false`（仍记录实际哈希进 RESULT.md）。
+- ASN 代价：IPA +~9 MB；扩展内存上限约 50 MiB，带 IP-ASN 规则时
+  扩展常驻内存须真机实测，出问题改 `INCLUDE_ASN=false` 回退。
+- 验包解 IPA 本体查：双 Bundle ID、appex、geo 三件、全部 Mach-O
+  执行位、无 `_CodeSignature` 残留、`_concord_start` 符号、
+  Info.plist 关键键；逐项记账、任一失败整步失败。

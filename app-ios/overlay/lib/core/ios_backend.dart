@@ -99,14 +99,45 @@ class _IosCoreApi implements CoreApi {
     return result;
   }
 
-  // Usage differential accounting: extension totals are per tunnel run;
-  // takeUsage returns the delta since the last ack as one entry, which
-  // the original usage database ingests (cumulative, clearable there).
   Map<String, Object?> _settingsCache = {'logLevel': 'warning', 'sniffing': false, 'ipv6': true};
+
+  // Usage differential accounting. Extension totals are per tunnel run;
+  // a take snapshots the delta since the last acked totals into a batch
+  // queue. The head batch is returned again until acked (the upstream
+  // database dedups by batch id, so a re-take after ingest-but-no-ack
+  // cannot double-count), and later snapshots queue behind it instead
+  // of being merged into a batch that may already be ingested. Queue,
+  // bases and the id counter persist in SharedPreferences, so an app
+  // kill between ingest and ack replays the same batch id.
   int _usageBaseUp = 0;
   int _usageBaseDown = 0;
-  int _usagePendingId = 0;
-  UsageBatch _usagePending = const UsageBatch();
+  int _usageBaseDirectUp = 0;
+  int _usageBaseDirectDown = 0;
+  int _usageBaseProxyUp = 0;
+  int _usageBaseProxyDown = 0;
+  bool _usageSplitKnown = false;
+  bool _usageStopped = false;
+  int _usageLastId = 0;
+  final List<
+    ({
+      UsageBatch batch,
+      int totalUp,
+      int totalDown,
+      int directUp,
+      int directDown,
+      int proxyUp,
+      int proxyDown,
+    })
+  >
+  _usageQueue = [];
+  bool _usageLoaded = false;
+  Future<void> _usageChain = Future<void>.value();
+
+  Future<T> _usageSerialized<T>(Future<T> Function() op) {
+    final result = _usageChain.then((_) => op());
+    _usageChain = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
 
   Future<Map<String, Object?>> _cmd(
     String cmd, [
@@ -125,9 +156,12 @@ class _IosCoreApi implements CoreApi {
     return map;
   }
 
-  Future<Map<String, Object?>?> _cmdOrNull(String cmd) async {
+  Future<Map<String, Object?>?> _cmdOrNull(
+    String cmd, [
+    Map<String, Object?> args = const {},
+  ]) async {
     try {
-      return await _cmd(cmd);
+      return await _cmd(cmd, args);
     } catch (_) {
       return null;
     }
@@ -193,9 +227,15 @@ class _IosCoreApi implements CoreApi {
   }
 
   @override
-  Future<void> logoutTailnet() async {}
+  Future<void> logoutTailnet() => throw const CoreMethodException(
+    code: 'unsupported',
+    message: 'iOS 不支持 Tailscale',
+  );
   @override
-  Future<void> loginTailnet() async {}
+  Future<void> loginTailnet() => throw const CoreMethodException(
+    code: 'unsupported',
+    message: 'iOS 不支持 Tailscale',
+  );
   @override
   Future<MeshPingResult> pingPeer(
     String addr, {
@@ -232,16 +272,35 @@ class _IosCoreApi implements CoreApi {
       );
     }
     _running = true;
-    _usageBaseUp = 0;
-    _usageBaseDown = 0;
-    _usagePending = const UsageBatch();
-    _usagePendingId = 0;
+    // New run, new totals. Queued unacked batches from the old run stay
+    // queued (their deltas were already snapshotted); only the bases
+    // for future deltas reset.
+    await _usageSerialized(() async {
+      await _loadUsage();
+      _usageBaseUp = 0;
+      _usageBaseDown = 0;
+      _usageBaseDirectUp = 0;
+      _usageBaseDirectDown = 0;
+      _usageBaseProxyUp = 0;
+      _usageBaseProxyDown = 0;
+      _usageSplitKnown = false;
+      _usageStopped = false;
+      await _saveUsage();
+    });
   }
 
   @override
   Future<void> stopEngine() => _serialized(_stopEngine);
 
   Future<void> _stopEngine() async {
+    // Snapshot the run's remaining delta before the totals vanish with
+    // the extension; it queues behind any unacked batch.
+    if (_running) {
+      await _usageSerialized(() async {
+        await _loadUsage();
+        if (!_usageStopped) await _snapshotUsage();
+      });
+    }
     final result = await _channel.invokeMapMethod<String, Object?>('stop');
     if (result?['ok'] != true) {
       throw CoreMethodException(
@@ -727,7 +786,12 @@ class _IosCoreApi implements CoreApi {
     bool changesOnly = false,
   }) async* {
     while (true) {
-      final map = await _cmdOrNull('traffic');
+      var map = onlyProxy
+          ? await _cmdOrNull('traffic', {'onlyProxy': true})
+          : await _cmdOrNull('traffic');
+      // An extension that rejects the onlyProxy argument must not blank
+      // the traffic UI; fall back to the unfiltered totals.
+      map ??= onlyProxy ? await _cmdOrNull('traffic') : null;
       yield TrafficSample(
         up: _int(map?['up']),
         down: _int(map?['down']),
@@ -740,67 +804,558 @@ class _IosCoreApi implements CoreApi {
     }
   }
 
-  @override
-  Future<void> resetTraffic() async {
+  static const _usagePrefsKey = 'ios.usageAccounting.v1';
+
+  Future<void> _loadUsage() async {
+    if (_usageLoaded) return;
+    _usageLoaded = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_usagePrefsKey);
+      if (raw == null) return;
+      final map = json.decode(raw);
+      if (map is! Map) return;
+      _usageBaseUp = _int(map['baseUp']);
+      _usageBaseDown = _int(map['baseDown']);
+      _usageBaseDirectUp = _int(map['baseDirectUp']);
+      _usageBaseDirectDown = _int(map['baseDirectDown']);
+      _usageBaseProxyUp = _int(map['baseProxyUp']);
+      _usageBaseProxyDown = _int(map['baseProxyDown']);
+      _usageSplitKnown = map['splitKnown'] == true;
+      _usageStopped = map['stopped'] == true;
+      _usageLastId = _int(map['lastId']);
+      final queue = map['queue'];
+      if (queue is List) {
+        for (final item in queue) {
+          if (item is! Map || item['batch'] is! Map) continue;
+          final batch = UsageBatch.fromJson(
+            (item['batch'] as Map).cast<String, Object?>(),
+          );
+          if (batch.id == 0 || batch.entries.isEmpty) continue;
+          _usageQueue.add((
+            batch: batch,
+            totalUp: _int(item['totalUp']),
+            totalDown: _int(item['totalDown']),
+            directUp: item['directUp'] is num ? _int(item['directUp']) : -1,
+            directDown:
+                item['directDown'] is num ? _int(item['directDown']) : -1,
+            proxyUp: item['proxyUp'] is num ? _int(item['proxyUp']) : -1,
+            proxyDown: item['proxyDown'] is num ? _int(item['proxyDown']) : -1,
+          ));
+          if (batch.id > _usageLastId) _usageLastId = batch.id;
+        }
+      }
+    } catch (_) {
+      // Corrupt accounting state must not block the tunnel; bases stay
+      // at zero and the counter-reset guard below bounds the error to
+      // the current run's totals.
+    }
+  }
+
+  Future<void> _saveUsage() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _usagePrefsKey,
+        json.encode({
+          'baseUp': _usageBaseUp,
+          'baseDown': _usageBaseDown,
+          'baseDirectUp': _usageBaseDirectUp,
+          'baseDirectDown': _usageBaseDirectDown,
+          'baseProxyUp': _usageBaseProxyUp,
+          'baseProxyDown': _usageBaseProxyDown,
+          'splitKnown': _usageSplitKnown,
+          'stopped': _usageStopped,
+          'lastId': _usageLastId,
+          'queue': [
+            for (final item in _usageQueue)
+              {
+                'totalUp': item.totalUp,
+                'totalDown': item.totalDown,
+                'directUp': item.directUp,
+                'directDown': item.directDown,
+                'proxyUp': item.proxyUp,
+                'proxyDown': item.proxyDown,
+                'batch': {
+                  'id': item.batch.id,
+                  'entries': [
+                    for (final e in item.batch.entries)
+                      {
+                        'slot': e.slot,
+                        'app': e.app,
+                        'domain': e.domain,
+                        'host': e.host,
+                        'node': e.node,
+                        'direct': e.direct,
+                        'up': e.up,
+                        'down': e.down,
+                      },
+                  ],
+                },
+              },
+          ],
+        }),
+      );
+    } catch (_) {}
+  }
+
+  int _nextUsageId(int nowMs) {
+    // Batch ids must never repeat: the usage database treats a batch
+    // whose id equals its stored mark as already ingested and drops
+    // it, so two takes in the same millisecond (or after a clock step
+    // back) would silently lose the second delta.
+    final id = nowMs > _usageLastId ? nowMs : _usageLastId + 1;
+    _usageLastId = id;
+    return id;
+  }
+
+  String get _usageNodeName {
+    final global = _selection['GLOBAL'];
+    if (global != null && global.isNotEmpty) return global;
+    for (final value in _selection.values) {
+      if (value.isNotEmpty) return value;
+    }
+    return '';
+  }
+
+  /// Snapshots the delta since the acked bases into the queue.
+  /// Returns false when the extension did not answer (bases untouched,
+  /// so a later take still sees the whole delta).
+  Future<bool> _snapshotUsage() async {
     final map = await _cmdOrNull('traffic');
-    if (map != null) {
+    if (map == null) return false;
+    // Extension-forwarded per-dimension entries (core usage.take
+    // shape) are authoritative when present.
+    final rawEntries = map['entries'];
+    if (rawEntries is List && rawEntries.isNotEmpty) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final entries = <UsageEntry>[];
+      for (final raw in rawEntries) {
+        if (raw is! Map) continue;
+        final direct = raw['direct'] == true;
+        final up = _int(raw['up']);
+        final down = _int(raw['down']);
+        if (up <= 0 && down <= 0) continue;
+        entries.add(
+          UsageEntry(
+            slot: _int(raw['slot']) > 0 ? _int(raw['slot']) : nowMs,
+            app: '${raw['app'] ?? ''}',
+            domain: '${raw['domain'] ?? ''}',
+            host: '${raw['host'] ?? ''}',
+            node: direct ? 'DIRECT' : '${raw['node'] ?? ''}',
+            direct: direct,
+            up: up < 0 ? 0 : up,
+            down: down < 0 ? 0 : down,
+          ),
+        );
+      }
+      if (entries.isNotEmpty) {
+        _usageQueue.add((
+          batch: UsageBatch(id: _nextUsageId(nowMs), entries: entries),
+          totalUp: _int(map['totalUp']),
+          totalDown: _int(map['totalDown']),
+          directUp: -1,
+          directDown: -1,
+          proxyUp: -1,
+          proxyDown: -1,
+        ));
+        await _saveUsage();
+        return true;
+      }
+    }
+
+    final totalUp = _int(map['totalUp']);
+    final totalDown = _int(map['totalDown']);
+    // A queued-but-unacked batch already covers totals up to its
+    // snapshot; the next delta starts there, not at the acked base.
+    var baseUp = _usageBaseUp;
+    var baseDown = _usageBaseDown;
+    if (_usageQueue.isNotEmpty) {
+      baseUp = _usageQueue.last.totalUp;
+      baseDown = _usageQueue.last.totalDown;
+    }
+    // Totals below the base mean a new tunnel run: count from zero.
+    // Both directions reset together, since a run restart zeroes
+    // both; resetting only the lagging one would mix runs.
+    if (totalUp < baseUp || totalDown < baseDown) {
+      baseUp = 0;
+      baseDown = 0;
+      _usageBaseUp = 0;
+      _usageBaseDown = 0;
+      _usageBaseDirectUp = 0;
+      _usageBaseDirectDown = 0;
+      _usageBaseProxyUp = 0;
+      _usageBaseProxyDown = 0;
+      _usageSplitKnown = false;
+    }
+    final up = totalUp - baseUp;
+    final down = totalDown - baseDown;
+    if (up <= 0 && down <= 0) return true;
+
+    // Direct/node split, best source first: split totals in the
+    // traffic reply, then an onlyProxy probe (the core traffic.watch
+    // argument; direct is the remainder), then the mode (direct and
+    // global modes are unambiguous). Rule mode with no split source
+    // cannot be attributed from totals alone and stays proxy/unknown
+    // rather than inventing a ratio.
+    int? directUp;
+    int? directDown;
+    int? proxyUp;
+    int? proxyDown;
+    var snapDirectUp = -1;
+    var snapDirectDown = -1;
+    var snapProxyUp = -1;
+    var snapProxyDown = -1;
+    final prev = _usageQueue.isEmpty ? null : _usageQueue.last;
+    // At a run's start (bases zeroed) split totals are also from zero.
+    final splitFromZero = baseUp == 0 && baseDown == 0;
+    final prevDirectUp =
+        prev?.directUp ??
+        (_usageSplitKnown ? _usageBaseDirectUp : (splitFromZero ? 0 : -1));
+    final prevDirectDown =
+        prev?.directDown ??
+        (_usageSplitKnown ? _usageBaseDirectDown : (splitFromZero ? 0 : -1));
+    final prevProxyUp =
+        prev?.proxyUp ??
+        (_usageSplitKnown ? _usageBaseProxyUp : (splitFromZero ? 0 : -1));
+    final prevProxyDown =
+        prev?.proxyDown ??
+        (_usageSplitKnown ? _usageBaseProxyDown : (splitFromZero ? 0 : -1));
+    if (map.containsKey('directUp') || map.containsKey('proxyUp')) {
+      final dUp = _int(map['directUp']);
+      final dDown = _int(map['directDown']);
+      final pUp = map.containsKey('proxyUp')
+          ? _int(map['proxyUp'])
+          : totalUp - dUp;
+      final pDown = map.containsKey('proxyDown')
+          ? _int(map['proxyDown'])
+          : totalDown - dDown;
+      if (prevDirectUp >= 0 &&
+          prevDirectDown >= 0 &&
+          prevProxyUp >= 0 &&
+          prevProxyDown >= 0 &&
+          dUp >= prevDirectUp &&
+          dDown >= prevDirectDown &&
+          pUp >= prevProxyUp &&
+          pDown >= prevProxyDown) {
+        directUp = dUp - prevDirectUp;
+        directDown = dDown - prevDirectDown;
+        proxyUp = pUp - prevProxyUp;
+        proxyDown = pDown - prevProxyDown;
+      }
+      snapDirectUp = dUp;
+      snapDirectDown = dDown;
+      snapProxyUp = pUp;
+      snapProxyDown = pDown;
+    }
+    if (directUp == null && _mode == 'rule') {
+      final probe = await _cmdOrNull('traffic', {'onlyProxy': true});
+      if (probe != null) {
+        final pUp = _int(probe['totalUp']);
+        final pDown = _int(probe['totalDown']);
+        // A probe that echoes the unfiltered totals (argument ignored
+        // by the extension) is indistinguishable from all-proxy
+        // traffic; either way direct=0 is the only safe reading, and
+        // it matches the mode fallback below. A probe above the
+        // totals is bogus and ignored.
+        if (pUp <= totalUp && pDown <= totalDown && prevProxyUp >= 0) {
+          proxyUp = pUp - prevProxyUp;
+          proxyDown = pDown - prevProxyDown;
+          if (proxyUp < 0 || proxyDown < 0) {
+            proxyUp = null;
+            proxyDown = null;
+          } else {
+            directUp = up - proxyUp;
+            directDown = down - proxyDown;
+          }
+        }
+        if (pUp <= totalUp && pDown <= totalDown) {
+          snapProxyUp = pUp;
+          snapProxyDown = pDown;
+          snapDirectUp = totalUp - pUp;
+          snapDirectDown = totalDown - pDown;
+        }
+      }
+    }
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final entries = <UsageEntry>[];
+    void addEntry(bool direct, String node, int eUp, int eDown) {
+      if (eUp <= 0 && eDown <= 0) return;
+      entries.add(
+        UsageEntry(
+          slot: nowMs,
+          app: '',
+          domain: '',
+          host: '',
+          node: node,
+          direct: direct,
+          up: eUp < 0 ? 0 : eUp,
+          down: eDown < 0 ? 0 : eDown,
+        ),
+      );
+    }
+
+    if (directUp != null && proxyUp != null) {
+      // Reconcile split rounding/reset drift onto the proxy entry so
+      // the batch total always equals the totals delta exactly.
+      var pUp = proxyUp;
+      var pDown = proxyDown!;
+      var dUp = directUp;
+      var dDown = directDown!;
+      pUp += up - (dUp + pUp);
+      pDown += down - (dDown + pDown);
+      if (pUp < 0) {
+        dUp += pUp;
+        pUp = 0;
+      }
+      if (pDown < 0) {
+        dDown += pDown;
+        pDown = 0;
+      }
+      addEntry(true, 'DIRECT', dUp, dDown);
+      addEntry(false, _usageNodeName, pUp, pDown);
+    } else if (_mode == 'direct') {
+      addEntry(true, 'DIRECT', up, down);
+    } else {
+      addEntry(false, _mode == 'global' ? _usageNodeName : '', up, down);
+    }
+    if (entries.isEmpty) return true;
+    _usageQueue.add((
+      batch: UsageBatch(id: _nextUsageId(nowMs), entries: entries),
+      totalUp: totalUp,
+      totalDown: totalDown,
+      directUp: snapDirectUp,
+      directDown: snapDirectDown,
+      proxyUp: snapProxyUp,
+      proxyDown: snapProxyDown,
+    ));
+    await _saveUsage();
+    return true;
+  }
+
+  @override
+  Future<void> resetTraffic() => _usageSerialized(() async {
+    await _loadUsage();
+    // Display-total reset (also fired after every stop upstream): it
+    // must not drop an unacked batch or the un-snapshotted delta.
+    // Snapshot first, then rebase; queued batches stay for ack.
+    if (!_usageStopped) await _snapshotUsage();
+    final map = await _cmdOrNull('traffic');
+    if (map != null && _usageQueue.isEmpty) {
       _usageBaseUp = _int(map['totalUp']);
       _usageBaseDown = _int(map['totalDown']);
+      _usageSplitKnown = false;
     }
-    _usagePending = const UsageBatch();
-    _usagePendingId = 0;
-  }
+    await _saveUsage();
+  });
 
   @override
   int? get readySession => _running ? 1 : null;
 
   @override
-  Future<UsageBatch> takeUsage() async {
-    if (_usagePending.id != 0) return _usagePending;
-    final map = await _cmdOrNull('traffic');
-    if (map == null) return const UsageBatch();
-    final totalUp = _int(map['totalUp']);
-    final totalDown = _int(map['totalDown']);
-    if (totalUp < _usageBaseUp) _usageBaseUp = 0;
-    if (totalDown < _usageBaseDown) _usageBaseDown = 0;
-    final up = totalUp - _usageBaseUp;
-    final down = totalDown - _usageBaseDown;
-    if (up <= 0 && down <= 0) return const UsageBatch();
-    final id = DateTime.now().millisecondsSinceEpoch;
-    _usagePending = UsageBatch(
-      id: id,
-      entries: [
-        UsageEntry(
-          slot: id,
-          app: '',
-          domain: '',
-          host: '',
-          node: '',
-          direct: false,
-          up: up < 0 ? 0 : up,
-          down: down < 0 ? 0 : down,
-        ),
+  Future<UsageBatch> takeUsage() => _usageSerialized(() async {
+    await _loadUsage();
+    if (_usageQueue.isNotEmpty) return _usageQueue.first.batch;
+    if (_usageStopped) {
+      // First take after stopUsage starts recording again (upstream
+      // contract): rebase to now so the stopped period is not counted.
+      final map = await _cmdOrNull('traffic');
+      if (map != null) {
+        _usageBaseUp = _int(map['totalUp']);
+        _usageBaseDown = _int(map['totalDown']);
+        _usageBaseDirectUp = 0;
+        _usageBaseDirectDown = 0;
+        _usageBaseProxyUp = 0;
+        _usageBaseProxyDown = 0;
+        _usageSplitKnown = false;
+      }
+      _usageStopped = false;
+      await _saveUsage();
+      return const UsageBatch();
+    }
+    await _snapshotUsage();
+    return _usageQueue.isEmpty
+        ? const UsageBatch()
+        : _usageQueue.first.batch;
+  });
+
+  @override
+  Future<void> ackUsage(int id) => _usageSerialized(() async {
+    await _loadUsage();
+    // Only the head batch can be acked, and only by its exact id:
+    // ack(0), a stale id, or a duplicate ack are no-ops, never a
+    // base reset that would recount the delta.
+    if (id == 0 || _usageQueue.isEmpty) return;
+    final head = _usageQueue.first;
+    if (head.batch.id != id) return;
+    _usageQueue.removeAt(0);
+    _usageBaseUp = head.totalUp;
+    _usageBaseDown = head.totalDown;
+    if (head.directUp >= 0 &&
+        head.directDown >= 0 &&
+        head.proxyUp >= 0 &&
+        head.proxyDown >= 0) {
+      _usageBaseDirectUp = head.directUp;
+      _usageBaseDirectDown = head.directDown;
+      _usageBaseProxyUp = head.proxyUp;
+      _usageBaseProxyDown = head.proxyDown;
+      _usageSplitKnown = true;
+    } else {
+      _usageSplitKnown = false;
+    }
+    await _saveUsage();
+  });
+
+  @override
+  Future<void> stopUsage() => _usageSerialized(() async {
+    await _loadUsage();
+    _usageStopped = true;
+    await _saveUsage();
+  });
+
+  // Extension replies are untyped JSON: every field is coerced, never
+  // cast, so a missing/renamed/oddly-typed field degrades to the DTO
+  // default instead of crashing the connections stream. Both the DTO
+  // camelCase names and the clash-style metadata nesting are read.
+  static int _connInt(Object? v) => switch (v) {
+    num() => v.toInt(),
+    String() => int.tryParse(v.trim()) ?? 0,
+    _ => 0,
+  };
+
+  static int? _connIntOrNull(Object? v) => switch (v) {
+    num() => v.toInt(),
+    String() => int.tryParse(v.trim()),
+    _ => null,
+  };
+
+  static String? _connStr(Object? v) {
+    if (v == null) return null;
+    final text = '$v'.trim();
+    return text.isEmpty ? null : text;
+  }
+
+  static bool _connBool(Object? v) =>
+      v == true || v == 1 || (v is String && v.toLowerCase() == 'true');
+
+  static List<String> _connStrings(Object? v) => switch (v) {
+    List() => [for (final e in v) if ('$e'.isNotEmpty) '$e'],
+    String() when v.isNotEmpty => [v],
+    _ => const [],
+  };
+
+  static int _connPort(Object? v) {
+    final port = _connInt(v);
+    return port < 0 ? 0 : (port > 65535 ? 65535 : port);
+  }
+
+  static int _connTimeMs(Object? v) {
+    if (v is num) {
+      final n = v.toInt();
+      // Seconds vs milliseconds: connection starts are recent either
+      // way, and 1e11 ms is year 5138 while 1e11 s is far future.
+      return n > 0 && n < 100000000000 ? n * 1000 : n;
+    }
+    if (v is String) {
+      final parsed = int.tryParse(v.trim());
+      if (parsed != null) return _connTimeMs(parsed);
+      return DateTime.tryParse(v)?.millisecondsSinceEpoch ?? 0;
+    }
+    return 0;
+  }
+
+  ConnectionInfo _connectionFrom(Map<dynamic, dynamic> c, int index) {
+    final meta = c['metadata'] is Map
+        ? c['metadata'] as Map<dynamic, dynamic>
+        : const <dynamic, dynamic>{};
+    Object? pick(List<String> keys) {
+      for (final key in keys) {
+        if (c[key] != null) return c[key];
+        if (meta[key] != null) return meta[key];
+      }
+      return null;
+    }
+
+    final failureRaw = c['failure'];
+    final timingRaw = c['timing'];
+    final rawId = _connIntOrNull(c['id']);
+    return ConnectionInfo(
+      // Missing ids get a unique negative placeholder per snapshot so
+      // list keying/diffing cannot merge distinct connections; a close
+      // for such an id fails in the extension instead of closing the
+      // wrong connection.
+      id: rawId ?? -(index + 1),
+      start: _connTimeMs(pick(['start', 'startTime', 'createdAt'])),
+      network: (_connStr(pick(['network', 'type'])) ?? 'tcp').toLowerCase(),
+      sourceIp: _connStr(pick(['sourceIp', 'sourceIP', 'source-ip'])) ?? '',
+      sourcePort: _connPort(pick(['sourcePort', 'source-port'])),
+      destinationIp: _connStr(
+        pick(['destinationIp', 'destinationIP', 'destination-ip']),
+      ),
+      destinationPort: _connPort(
+        pick(['destinationPort', 'destination-port']),
+      ),
+      host: _connStr(pick(['host'])),
+      sniffHost: _connStr(pick(['sniffHost', 'sniff-host'])),
+      inboundType:
+          _connStr(pick(['inboundType', 'inbound-type', 'inbound'])) ?? 'tun',
+      inboundIp: _connStr(pick(['inboundIp', 'inboundIP', 'inbound-ip'])),
+      inboundPort: _connIntOrNull(pick(['inboundPort', 'inbound-port'])),
+      inboundName: _connStr(pick(['inboundName', 'inbound-name'])),
+      inboundUser: _connStr(pick(['inboundUser', 'inbound-user'])),
+      dnsMode: _connStr(pick(['dnsMode', 'dns-mode'])),
+      uid: _connIntOrNull(pick(['uid'])),
+      process: _connStr(pick(['process'])),
+      processPath: _connStr(pick(['processPath', 'process-path'])),
+      remoteDestination: _connStr(
+        pick(['remoteDestination', 'remote-destination']),
+      ),
+      sourceGeoIp: pick(['sourceGeoIp', 'sourceGeoIP']) == null
+          ? null
+          : _connStrings(pick(['sourceGeoIp', 'sourceGeoIP'])),
+      destinationGeoIp: pick(['destinationGeoIp', 'destinationGeoIP']) == null
+          ? null
+          : _connStrings(pick(['destinationGeoIp', 'destinationGeoIP'])),
+      sourceAsn: _connStr(pick(['sourceAsn', 'sourceASN'])),
+      destinationAsn: _connStr(pick(['destinationAsn', 'destinationASN'])),
+      specialRules: _connStr(pick(['specialRules', 'special-rules'])),
+      specialProxy: _connStr(pick(['specialProxy', 'special-proxy'])),
+      mitm: _connBool(c['mitm']),
+      mitmRefused: _connBool(c['mitmRefused'] ?? c['mitm-refused']),
+      chains: _connStrings(c['chains']),
+      providerChains: _connStrings(
+        c['providerChains'] ?? c['provider-chains'],
+      ),
+      rule: _connStr(c['rule']) ?? '',
+      rulePayload: _connStr(c['rulePayload'] ?? c['rule-payload']) ?? '',
+      ruleIndex: _connIntOrNull(c['ruleIndex'] ?? c['rule-index']),
+      upload: _connInt(c['upload']) < 0 ? 0 : _connInt(c['upload']),
+      download: _connInt(c['download']) < 0 ? 0 : _connInt(c['download']),
+      failure: failureRaw is Map && _connStr(failureRaw['kind']) != null
+          ? ConnectionFailureDto(
+              kind: _connStr(failureRaw['kind'])!,
+              message: _connStr(failureRaw['message']) ?? '',
+            )
+          : null,
+      timing: timingRaw is Map && _connTimeMs(timingRaw['accepted']) > 0
+          ? ConnectionTimingDto(
+              accepted: _connTimeMs(timingRaw['accepted']),
+              dnsStart: _connIntOrNull(timingRaw['dnsStart']),
+              dnsEnd: _connIntOrNull(timingRaw['dnsEnd']),
+              routed: _connIntOrNull(timingRaw['routed']),
+              dialStart: _connIntOrNull(timingRaw['dialStart']),
+              connected: _connIntOrNull(timingRaw['connected']),
+              tls: _connIntOrNull(timingRaw['tls']),
+              dialEnd: _connIntOrNull(timingRaw['dialEnd']),
+              decrypted: _connIntOrNull(timingRaw['decrypted']),
+            )
+          : null,
+      dnsQueries: [
+        for (final id in (c['dnsQueries'] is List ? c['dnsQueries'] as List : const []))
+          if (_connIntOrNull(id) != null) _connIntOrNull(id)!,
       ],
     );
-    _usagePendingId = id;
-    _pendingTotals = (totalUp, totalDown);
-    return _usagePending;
-  }
-
-  (int, int) _pendingTotals = (0, 0);
-
-  @override
-  Future<void> ackUsage(int id) async {
-    if (id == _usagePendingId) {
-      _usageBaseUp = _pendingTotals.$1;
-      _usageBaseDown = _pendingTotals.$2;
-      _usagePending = const UsageBatch();
-      _usagePendingId = 0;
-    }
-  }
-
-  @override
-  Future<void> stopUsage() async {
   }
 
   @override
@@ -813,30 +1368,9 @@ class _IosCoreApi implements CoreApi {
       final list = <ConnectionInfo>[];
       final raw = map?['connections'];
       if (raw is List) {
-        for (final c in raw) {
-          if (c is! Map) continue;
-          list.add(
-            ConnectionInfo(
-              id: int.tryParse('${c['id']}') ?? -1,
-              start: 0,
-              network: '${c['network'] ?? 'tcp'}',
-              sourceIp: '',
-              sourcePort: 0,
-              destinationPort:
-                  int.tryParse('${c['destinationPort']}') ?? 0,
-              host: c['host'] is String ? c['host'] as String : null,
-              inboundType: 'tun',
-              chains: [
-                for (final e in (c['chains'] is List ? c['chains'] as List : const [])) '$e',
-              ],
-              providerChains: const [],
-              rule: '${c['rule'] ?? ''}',
-              rulePayload: '',
-              upload: _int(c['upload']),
-              download: _int(c['download']),
-              dnsQueries: const [],
-            ),
-          );
+        for (var i = 0; i < raw.length; i++) {
+          final c = raw[i];
+          if (c is Map) list.add(_connectionFrom(c, i));
         }
       }
       yield ConnectionsReset(ConnectionSnapshot(list));
@@ -866,36 +1400,101 @@ class _IosCoreApi implements CoreApi {
   @override
   Future<void> clearDnsCache() async {}
 
+  /// Canonical LogLevel names are debug/info/warning/error/silent.
+  /// Known aliases fold to them; an unknown level is kept verbatim
+  /// (lowercased) instead of being misreported as info — upstream
+  /// mapping still collapses unknown to info for display, but the DTO
+  /// layer must not invent a severity the core never claimed.
+  static String _logLevelName(Object? raw) {
+    if (raw is num) {
+      // Numeric severities seen in the wild: 0=debug..3=error
+      // (concord tiers order) — anything else stays unknown.
+      return switch (raw.toInt()) {
+        0 => 'debug',
+        1 => 'info',
+        2 => 'warning',
+        3 => 'error',
+        _ => 'unknown',
+      };
+    }
+    final name = '${raw ?? ''}'.trim().toLowerCase();
+    return switch (name) {
+      '' => 'info',
+      'warn' || 'warning' => 'warning',
+      'err' || 'error' || 'fatal' || 'panic' || 'critical' => 'error',
+      'trace' || 'debug' => 'debug',
+      'information' || 'info' => 'info',
+      'silent' || 'off' || 'none' => 'silent',
+      _ => name,
+    };
+  }
+
+  static int? _logSeverity(String level) => switch (level) {
+    'debug' => 0,
+    'info' => 1,
+    'warning' => 2,
+    'error' => 3,
+    'silent' => 4,
+    _ => null,
+  };
+
   @override
   Stream<List<LogEntry>> watchLogs({LogLevel level = LogLevel.debug}) async* {
-    final seen = <String>{};
+    // The extension returns a ring-buffer snapshot each poll. Dedup by
+    // occurrence count per (level, text, time) against the previous
+    // snapshot: identical repeated lines are real repeats and must
+    // not be swallowed, and the same text at another level is a
+    // different line.
+    var previous = <String, int>{};
+    final minSeverity = _logSeverity(level.name) ?? 0;
     while (true) {
-      final map = await _cmdOrNull('logs');
+      final map = await _cmdOrNull('logs', {'level': level.name});
       final out = <LogEntry>[];
-      void addLine(String text, String lvl) {
-        if (text.isEmpty || !seen.add(text)) return;
-        if (seen.length > 2000) seen.remove(seen.first);
-        out.add(
-          LogEntry(
-            level: lvl,
-            time: DateTime.now().millisecondsSinceEpoch,
-            text: text,
-          ),
-        );
-      }
-
+      final current = <String, int>{};
       final logs = map?['logs'];
       if (logs is List) {
         for (final e in logs) {
+          String text;
+          String lvl;
+          int time;
           if (e is Map) {
-            addLine(
-              '${e['message'] ?? e['msg'] ?? e['text'] ?? ''}',
-              '${e['level'] ?? 'info'}',
-            );
+            text = '${e['message'] ?? e['msg'] ?? e['text'] ?? e['payload'] ?? ''}';
+            lvl = _logLevelName(e['level'] ?? e['lvl'] ?? e['severity']);
+            time = _connTimeMs(e['time'] ?? e['timestamp'] ?? e['ts']);
           } else {
-            addLine('$e', 'info');
+            text = '$e';
+            lvl = 'info';
+            time = 0;
+            final prefix = RegExp(
+              r'^\[(debug|info|warn|warning|error|fatal|trace)\]\s*',
+              caseSensitive: false,
+            ).firstMatch(text);
+            if (prefix != null) {
+              lvl = _logLevelName(prefix.group(1));
+              text = text.substring(prefix.end);
+            }
           }
+          if (text.isEmpty) continue;
+          final key = '$lvl\u0000$time\u0000$text';
+          final seen = (current[key] = (current[key] ?? 0) + 1);
+          if (seen <= (previous[key] ?? 0)) continue;
+          // Level filter: known severities below the request drop;
+          // unknown levels are kept (dropping them could hide errors),
+          // except under silent, which means no logs at all.
+          final severity = _logSeverity(lvl);
+          if (minSeverity >= 4) continue;
+          if (severity != null && severity < minSeverity) continue;
+          out.add(
+            LogEntry(
+              level: lvl,
+              time: time > 0
+                  ? time
+                  : DateTime.now().millisecondsSinceEpoch,
+              text: text,
+            ),
+          );
         }
+        previous = current;
       }
       if (out.isNotEmpty) yield out;
       await Future<void>.delayed(const Duration(seconds: 2));
@@ -943,14 +1542,31 @@ class _IosCoreApi implements CoreApi {
 
   @override
   Future<JsonMap?> mitmCertificate() async => null;
+  // MITM actions must not fake success on iOS: generating/validating/
+  // issuing/running would leave the user believing decryption is on.
   @override
-  Future<JsonMap> generateMitmCertificate() async => const {};
+  Future<JsonMap> generateMitmCertificate() => throw const CoreMethodException(
+    code: 'unsupported',
+    message: 'iOS 不支持 MITM（HTTPS 解密）',
+  );
   @override
-  Future<JsonMap> validateMitm(JsonMap config) async => const {};
+  Future<JsonMap> validateMitm(JsonMap config) =>
+      throw const CoreMethodException(
+        code: 'unsupported',
+        message: 'iOS 不支持 MITM（HTTPS 解密）',
+      );
   @override
-  Future<String> issueMitmCertificate(String host) async => '';
+  Future<String> issueMitmCertificate(String host) =>
+      throw const CoreMethodException(
+        code: 'unsupported',
+        message: 'iOS 不支持 MITM（HTTPS 解密）',
+      );
   @override
-  Future<Object?> runMitmScript(String name, {Duration? guard}) async => null;
+  Future<Object?> runMitmScript(String name, {Duration? guard}) =>
+      throw const CoreMethodException(
+        code: 'unsupported',
+        message: 'iOS 不支持 MITM（HTTPS 解密）',
+      );
   @override
   Future<Object?> mitmExchanges(int connectionId) async => null;
   @override
@@ -988,7 +1604,11 @@ class _IosCoreApi implements CoreApi {
   @override
   Future<JsonMap> mitmModuleStatus() async => const {};
   @override
-  Future<void> fetchMitmModule({String? name}) async {}
+  Future<void> fetchMitmModule({String? name}) =>
+      throw const CoreMethodException(
+        code: 'unsupported',
+        message: 'iOS 不支持 MITM 模块',
+      );
 }
 
 const _missing = Object();
