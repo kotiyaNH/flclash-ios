@@ -178,6 +178,10 @@ jobs:
           flutter create --platforms=ios --org com.lalve --project-name fl_clash . 2>&1 | tee /tmp/appios/flutter-create.log | tail -5
           cp "$GITHUB_WORKSPACE/app-ios/overlay/ios/Runner/AppDelegate.swift" ios/Runner/AppDelegate.swift
           ls ios/Runner/SceneDelegate.swift 2>/dev/null && echo "⚠️ 模板含 SceneDelegate，window 通道注册需复核" || true
+          # Info.plist 权限键/URL Scheme + 上游图标入 AppIcon（flutter create 后才有 ios/）
+          python3 "$GITHUB_WORKSPACE/app-ios/tools/apply_overlay.py" --ios-plist-icon 2>&1 | tee /tmp/appios/plist-icon.log
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' ios/Runner/Info.plist
+          ls -l ios/Runner/Assets.xcassets/AppIcon.appiconset/
           perl -i -pe 's/PRODUCT_BUNDLE_IDENTIFIER = (?![^;]*RunnerTests)[^;]+;/PRODUCT_BUNDLE_IDENTIFIER = com.lalve.livecontainer;/g' ios/Runner.xcodeproj/project.pbxproj
           sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*/IPHONEOS_DEPLOYMENT_TARGET = 17.0/g' ios/Runner.xcodeproj/project.pbxproj
           grep PRODUCT_BUNDLE_IDENTIFIER ios/Runner.xcodeproj/project.pbxproj
@@ -266,6 +270,23 @@ jobs:
             for g in Country.mmdb GeoSite.dat; do
               [ -f "$APPEX/$g" ] && echo "✅ geo $g" || { echo "❌ geo 缺 $g"; STATUS=failure; }
             done
+            # Info.plist 权限键 / URL Scheme / 图标（apply_overlay --ios-plist-icon）
+            for k in NSCameraUsageDescription NSPhotoLibraryUsageDescription NSLocalNetworkUsageDescription NSLocationWhenInUseUsageDescription; do
+              V=$(plist "$APP/Info.plist" "$k")
+              [ -n "$V" ] && [ "$V" != "读取失败" ] && echo "✅ $k" || { echo "❌ Info.plist 缺 $k"; STATUS=failure; }
+            done
+            SCHEMES=$(plist "$APP/Info.plist" CFBundleURLTypes)
+            echo "CFBundleURLTypes: $SCHEMES"
+            for s in clash clashmeta flclash; do
+              echo "$SCHEMES" | grep -qw "$s" && echo "✅ URL scheme $s" || { echo "❌ 缺 URL scheme $s"; STATUS=failure; }
+            done
+            ICON_FILES=$(plist "$APP/Info.plist" CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles)
+            echo "CFBundleIconFiles: $ICON_FILES"
+            if [ -f "$APP/Assets.car" ] && [ "$ICON_FILES" != "读取失败" ]; then
+              echo "✅ AppIcon 已编入 Assets.car"
+            else
+              echo "❌ AppIcon 未编入（Assets.car 或 CFBundleIcons 缺失）"; STATUS=failure
+            fi
             nm -U "$APPEX/FlClashTunnel" > /tmp/appios/appex-symbols.txt 2>/dev/null || true
             grep -Eq '[[:space:]][Tt][[:space:]]_concord_start[[:space:]]*$' /tmp/appios/appex-symbols.txt \
               && echo "✅ _concord_start" || { echo "❌ 无 _concord_start"; STATUS=failure; }
@@ -321,7 +342,7 @@ jobs:
             echo "## overlay"; echo '```'; cat /tmp/appios/overlay.txt 2>/dev/null || echo "(无)"; echo '```'
             echo "## upstream 日志尾部（最后 80 行）"; echo '```'; tail -80 /tmp/appios/upstream.log 2>/dev/null || echo "(无)"; echo '```'
             echo "## 验包"; echo '```'; cat /tmp/appios/verify.txt 2>/dev/null || echo "(未验包)"; echo '```'
-            for p in core tunnel flutter-create pubget analyze flutter-config pod flutter-build; do
+            for p in core tunnel flutter-create plist-icon pubget analyze flutter-config pod flutter-build; do
               if [ -f /tmp/appios/$p.log ]; then
                 echo "## $p 日志尾部（最后 80 行）"; echo '```'
                 tail -80 /tmp/appios/$p.log; echo '```'
