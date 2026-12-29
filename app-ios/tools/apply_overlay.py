@@ -75,6 +75,18 @@ class _IosAccessItem extends StatelessWidget {
 """)
 print("patched lib/views/tools.dart (IosAccessItem)")
 
+# SupportPlatform: iOS must not throw on dashboard build.
+edit("lib/enum/enum.dart", "  Android;", "  Android,\n  IOS;")
+edit("lib/enum/enum.dart",
+     "    } else if (system.isAndroid) {\n      return SupportPlatform.Android;\n    }",
+     "    } else if (system.isAndroid) {\n      return SupportPlatform.Android;\n    } else if (system.isIOS) {\n      return SupportPlatform.IOS;\n    }")
+edit("lib/enum/enum.dart",
+     "vpnButton(platforms: [SupportPlatform.Android]),",
+     "vpnButton(platforms: [SupportPlatform.Android, SupportPlatform.IOS]),")
+edit("lib/models/config.dart",
+     "final List<DashboardWidget> platformDefaultDashboardWidgets = system.isAndroid",
+     "final List<DashboardWidget> platformDefaultDashboardWidgets =\n    (system.isAndroid || system.isIOS)")
+
 if failures:
     print("\nFAILED anchors:")
     for f in failures:
