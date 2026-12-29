@@ -13,7 +13,10 @@ import os
 /// `ConcordIosOptions` 的 C 布局：u32 worker_threads（偏移 0）、
 /// u64 memory_limit（偏移 8）、u64 memory_safety_margin（偏移 16），共 24 字节。
 /// 字段为 0 表示用核心 iOS profile 的默认值（2 个 worker、内存上限 44 MiB、
-/// 安全余量 6 MiB）。Swift struct 布局不保证与 C 一致，故手工按偏移写缓冲。
+/// 安全余量 6 MiB）。宿主显式传 worker（自动按核数封顶 4，见
+/// PacketTunnelProvider.resolveWorkerThreads），内存上限仍 44 MiB 不放大——
+/// 扩展约 50MB 杀线，加线程不加内存。Swift struct 布局不保证与 C 一致，
+/// 故手工按偏移写缓冲。
 struct ConcordIosOptions {
     var workerThreads: UInt32 = 0
     var memoryLimit: UInt64 = 0
@@ -182,6 +185,10 @@ final class ConcordCore: @unchecked Sendable {
     private let lock = NSLock()
 
     private var coreStarted = false
+    /// 首次真正启动时生效的 worker 数（0 已归一为核心默认 2）。
+    /// concord_start 进程内只生效一次，进程复用时后续请求不改变它，
+    /// status 回读以此为准，避免把请求值假装成实际值。
+    private var startedWorkerThreadsValue: Int?
     private var session: UInt64 = 0
     private var nextRequestID: UInt64 = 0
     /// 等待响应的 unary / stream 首响应，键为请求 id。值为 result 的原始 JSON。
@@ -215,10 +222,20 @@ final class ConcordCore: @unchecked Sendable {
         if already { return }
         let rc = options.withCBuffer { concord_start($0) }
         guard rc == 0 else { throw ConcordError.coreNotStarted }
+        let effectiveWorkers = options.workerThreads == 0
+            ? 2 : Int(options.workerThreads)
         lock.lock()
         coreStarted = true
+        startedWorkerThreadsValue = effectiveWorkers
         lock.unlock()
-        appendLog("concord_start 成功")
+        appendLog("concord_start 成功（worker \(effectiveWorkers)）")
+    }
+
+    /// 实际生效的 worker 数；核心未启动为 nil。
+    var startedWorkerThreads: Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return startedWorkerThreadsValue
     }
 
     var isCoreStarted: Bool {
@@ -511,8 +528,17 @@ final class ConcordCore: @unchecked Sendable {
             }
         }
         // 单批事件数设上限，防异常大批把扩展内存打满（credit/maxBatchBytes
-        // 本应先拦住，这里是第二道闸）。
-        let rawEvents = params["data"] as? [Any] ?? []
+        // 本应先拦住，这里是第二道闸）。data 形状容错：文档口径是数组，
+        // 但 latest 类流（traffic/engine）若发单对象，旧版直接丢弃表现为
+        // 流量恒 0；单对象/标量一律包成一条事件交给 handler 归一化。
+        let rawEvents: [Any]
+        if let array = params["data"] as? [Any] {
+            rawEvents = array
+        } else if let single = params["data"] {
+            rawEvents = [single]
+        } else {
+            rawEvents = []
+        }
         let events = rawEvents.prefix(512).compactMap {
             try? JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed])
         }
@@ -524,12 +550,16 @@ final class ConcordCore: @unchecked Sendable {
 
     // MARK: 日志环形缓冲
 
+    /// 复用的时间戳格式化器，只在 lock 内使用（Formatter 非线程安全）。
+    /// 旧版每行新建 ISO8601DateFormatter，info 日志洪流下是纯浪费。
+    private let logStampFormatter = ISO8601DateFormatter()
+
     func appendLog(_ line: String) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
         let trimmed = line.count > logLineCapacity
             ? String(line.prefix(logLineCapacity)) + "…（截断）"
             : line
         lock.lock()
+        let stamp = logStampFormatter.string(from: Date())
         logLines.append("\(stamp) \(trimmed)")
         if logLines.count > logCapacity {
             logLines.removeFirst(logLines.count - logCapacity)

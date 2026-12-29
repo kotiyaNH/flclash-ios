@@ -442,13 +442,17 @@ enum ConfigSanitizer {
         }
 
         if !changedAny {
-            report.sanitizedBytes = report.originalBytes
-            return SanitizedConfig(yaml: yaml, report: report, usableNames: usableNames)
+            // 无其它改动也要解双引号 \U/\u 转义（见 decodeDoubleQuotedEscapes），
+            // 否则节点名 emoji 在核心/界面显示成 U0001F500 字面量。
+            let decoded = decodeDoubleQuotedEscapes(yaml)
+            report.sanitizedBytes = decoded.utf8.count
+            return SanitizedConfig(yaml: decoded, report: report, usableNames: usableNames)
         }
         var result = output.joined(separator: "\n")
         if yaml.hasSuffix("\n") && !result.hasSuffix("\n") {
             result += "\n"
         }
+        result = decodeDoubleQuotedEscapes(result)
         report.sanitizedBytes = result.utf8.count
         return SanitizedConfig(yaml: result, report: report, usableNames: usableNames)
     }
@@ -1136,27 +1140,39 @@ enum ConfigSanitizer {
         var text = raw.trimmingCharacters(in: .whitespaces)
         if text.isEmpty { return nil }
         if text.hasPrefix("\"") && text.count >= 2 {
-            // 双引号：取到配对引号，处理常见转义。
+            // 双引号：取到配对引号，处理 YAML 转义，含 \UXXXXXXXX /
+            // \uXXXX（节点名 emoji 常见写法，旧版只吃掉反斜杠留下
+            // U0001F500 字面量，组员名与核心真名对不上）。
+            let chars = Array(text)
             var result = ""
-            var escaped = false
-            var cursor = text.index(after: text.startIndex)
-            while cursor < text.endIndex {
-                let character = text[cursor]
-                if escaped {
-                    switch character {
+            var index = 1
+            while index < chars.count {
+                let character = chars[index]
+                if character == "\"" {
+                    return result
+                }
+                if character == "\\", index + 1 < chars.count {
+                    let escaped = chars[index + 1]
+                    if escaped == "U" || escaped == "u" {
+                        let digits = escaped == "U" ? 8 : 4
+                        if let decoded = decodeUnicodeEscape(
+                            chars, at: index, digits: digits) {
+                            result.append(decoded.character)
+                            index = decoded.nextIndex
+                            continue
+                        }
+                    }
+                    switch escaped {
                     case "n": result.append("\n")
                     case "t": result.append("\t")
-                    default: result.append(character)
+                    case "r": result.append("\r")
+                    default: result.append(escaped)
                     }
-                    escaped = false
-                } else if character == "\\" {
-                    escaped = true
-                } else if character == "\"" {
-                    return result
-                } else {
-                    result.append(character)
+                    index += 2
+                    continue
                 }
-                cursor = text.index(after: cursor)
+                result.append(character)
+                index += 1
             }
             return result
         }
@@ -1188,6 +1204,110 @@ enum ConfigSanitizer {
             return nil
         }
         return text
+    }
+
+    /// 解一个 \UXXXXXXXX / \uXXXX 转义（chars[at] 为反斜杠），
+    /// 含 \u 高低代理对合并。非法 hex/标量返回 nil，调用方原样保留，
+    /// 不误伤普通文本里恰好长得像转义的内容。
+    private static func decodeUnicodeEscape(
+        _ chars: [Character], at start: Int, digits: Int
+    ) -> (character: Character, nextIndex: Int)? {
+        let hexStart = start + 2
+        guard hexStart + digits <= chars.count else { return nil }
+        let hex = String(chars[hexStart..<(hexStart + digits)])
+        guard hex.allSatisfy({ $0.isHexDigit }),
+              let value = UInt32(hex, radix: 16) else { return nil }
+        // 高代理：须紧跟 \uDC00–\uDFFF 低代理才合并，落单不解。
+        if (0xD800...0xDBFF).contains(value) {
+            let lowStart = hexStart + digits
+            guard digits == 4, lowStart + 6 <= chars.count,
+                  chars[lowStart] == "\\", chars[lowStart + 1] == "u" else {
+                return nil
+            }
+            let lowHex = String(chars[(lowStart + 2)..<(lowStart + 6)])
+            guard lowHex.allSatisfy({ $0.isHexDigit }),
+                  let low = UInt32(lowHex, radix: 16),
+                  (0xDC00...0xDFFF).contains(low) else { return nil }
+            let combined = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00)
+            guard let scalar = Unicode.Scalar(combined) else { return nil }
+            return (Character(scalar), lowStart + 6)
+        }
+        guard let scalar = Unicode.Scalar(value) else { return nil }
+        return (Character(scalar), hexStart + digits)
+    }
+
+    /// 把 YAML 双引号标量里的 \U/\u 转义改写成真字符（仍保留双引号）。
+    /// 核心 YAML 解析器若不认 \U 转义，节点名会显示 U0001F500 字面量；
+    /// 在清洗输出阶段解掉，核心与界面拿到的都是真 emoji。
+    /// 只动双引号标量（YAML 转义语义所在），单引号/普通文本里的
+    /// 反斜杠是字面量，一律不碰；\\U（转义过的反斜杠）不解；
+    /// 解出引号/反斜杠/控制字符时保留原转义，防改坏 YAML。
+    static func decodeDoubleQuotedEscapes(_ yaml: String) -> String {
+        guard yaml.contains("\\U") || yaml.contains("\\u") else { return yaml }
+        return yaml.components(separatedBy: "\n").map { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") { return line }
+            let chars = Array(line)
+            var result = ""
+            var index = 0
+            while index < chars.count {
+                let character = chars[index]
+                // 引号须在标量起始位置（行首或 : - [ { , 之后），
+                // 普通文本中间的引号不算双引号标量。
+                let previous = result.last(where: { $0 != " " && $0 != "\t" })
+                let atScalarStart = previous == nil
+                    || [":", "-", "[", "{", ","].contains(previous!)
+                guard character == "\"", atScalarStart else {
+                    result.append(character)
+                    index += 1
+                    continue
+                }
+                // 扫描到配对引号，段内解转义；无配对则整行原样。
+                var segment = "\""
+                var cursor = index + 1
+                var closed = false
+                while cursor < chars.count {
+                    let current = chars[cursor]
+                    if current == "\"" {
+                        segment.append(current)
+                        cursor += 1
+                        closed = true
+                        break
+                    }
+                    if current == "\\", cursor + 1 < chars.count {
+                        let escaped = chars[cursor + 1]
+                        if escaped == "U" || escaped == "u" {
+                            let digits = escaped == "U" ? 8 : 4
+                            if let decoded = decodeUnicodeEscape(
+                                chars, at: cursor, digits: digits),
+                               let scalar = decoded.character.unicodeScalars.first,
+                               scalar.value >= 0x20,
+                               decoded.character != "\"",
+                               decoded.character != "\\" {
+                                segment.append(decoded.character)
+                                cursor = decoded.nextIndex
+                                continue
+                            }
+                        }
+                        // 其它转义（含 \\ 与非法 \U）原样保留两字符。
+                        segment.append(current)
+                        segment.append(escaped)
+                        cursor += 2
+                        continue
+                    }
+                    segment.append(current)
+                    cursor += 1
+                }
+                if closed {
+                    result += segment
+                    index = cursor
+                } else {
+                    result.append(character)
+                    index += 1
+                }
+            }
+            return result
+        }.joined(separator: "\n")
     }
 
     private static func boolScalar(_ raw: String) -> Bool? {

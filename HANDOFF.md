@@ -1,5 +1,26 @@
 # HANDOFF
 
+## 2026-12-29 原版 Flutter UI 整包集成（app-ios overlay）
+
+- kotiya 批准处理已克隆上游代码。仓内只放 overlay（app-ios/），CI 克隆
+  FlClash 钉 3bd22c4 + 子模块 prism_ui/concord，叠 overlay 后构建；
+  隧道 appex 单独 XcodeGen 构建后嵌入 Runner.app/PlugIns。
+- iOS 后端 lib/core/ios_backend.dart：applyConfig 存配置、startEngine
+  开隧道、stopEngine 关隧道，流量/代理/日志/连接轮询扩展命令；
+  累积使用量差分入账原版 usage 数据库；排除页改路由/域名+DNS 模式+MTU
+  （iOS 无 MDM 不能按应用排除，明说）；Tailscale/MITM 明说不支持。
+- workflow 暂存 app-ios/flclash-ios-app.yml.txt，须浏览器补入
+  .github/workflows/；prototype workflow 换新版 txt 同样待浏览器整文件替换。
+- ⚠️ 同 Bundle ID com.lalve.livecontainer 覆盖 LiveContainer，装前备份。
+
+## 2026-12-29 隧道性能/DNS 防泄漏/真机三 bug（只改隧道与清洗侧）
+
+- 性能：MTU 默认 1280→1400（可调 1280/1400/1500，`providerConfiguration.mtu`）；worker 固定 2→自动按核数封顶 4（`workerThreads` 0=自动），内存看门狗 44MiB/6MiB 不变，进程复用时实际值 status 如实回读；logLevel 默认 info→warning 且 log.watch 跟随级别（旧版写死 info）、热改重订；sniffing 未传默认关（fake-ip 已有映射）；log/connection/engine 流攒批 250ms→1s 降载；status 编码缓存。
+- 排除：`excludedRoutes`（[String] CIDR→NE excludedRoutes，覆盖隧道/DNS/fake-ip 段的条目跳过记诊断）；`excludedDomains`（[String]→注入 DOMAIN-SUFFIX,…,DIRECT 规则，NE 无域名路由排除，改 DNS matchDomains 会泄漏故不用）。
+- DNS 防泄漏：`dnsMode` fake-ip（默认）/redir-host/off（off=不覆盖订阅）；fake-ip/redir-host 改写 dns 段定版 enable/enhanced-mode、`respect-rules: true` 远程解析走代理、`direct-nameserver` 国内分流、缺失上游补齐，订阅 nameserver/nameserver-policy 保留（清洗只删 dns.listen）；关 IPv6 时 dns.ipv6=false 拦 AAAA、v6 路由保留；注入被核心拒绝时 aggressive 用改写前 YAML 降级。节点出口 IP 质量（机房广播等）App 改不了，不误导。
+- 真机三 bug：流量/连接恒 0——订阅失败最小参数重试+延迟重试+命令补订、事件 data 单对象不丢、traffic/connection 字段形状宽容归一化、status.streams 诊断计数（events/unparsed/lastEventAt/lastKeys）；节点名 emoji U0001F500——清洗 unquote 与输出 YAML 双引号 \U/\u 转义解码（单引号/普通文本不碰），本地解析同步；mode 切换无法识别——handleAppMessage 必回 JSON、mode 请求容错+回读确认统一 {ok,mode,confirmed}。
+- 验证：selfcheck 25 过/0 不过/3 警告（与基线同）；本地 Swift 抽逻辑真编译断言全过（harness 抓到 maskedBytes UInt8 移位溢出崩溃已修）；未真机验证，CI 编译与真机测速/DNS 泄漏检测待验。
+
 ## 2026-12-29 真机首测故障修复（隧道秒停/代理列表空）
 
 - 真机证据：订阅导入成功（用量/到期正常），点开隧道立即停止、代理列表空、失败原因不可见。

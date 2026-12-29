@@ -731,15 +731,37 @@ enum LocalProxyCatalog {
                     case "\"": result.append("\""); rest = after.dropFirst()
                     case "\\": result.append("\\"); rest = after.dropFirst()
                     case "/": result.append("/"); rest = after.dropFirst()
-                    case "u":
-                        let hex = after.dropFirst().prefix(4)
-                        if hex.count == 4,
-                           let value = UInt32(hex, radix: 16),
-                           let scalar = Unicode.Scalar(value) {
-                            result.append(Character(scalar))
-                            rest = after.dropFirst(1 + 4)
+                    case "u", "U":
+                        // \uXXXX / \UXXXXXXXX（节点名 emoji），含代理对。
+                        let digits = escaped == "U" ? 8 : 4
+                        let hex = after.dropFirst().prefix(digits)
+                        if hex.count == digits,
+                           hex.allSatisfy({ $0.isHexDigit }),
+                           let value = UInt32(hex, radix: 16) {
+                            if (0xD800...0xDBFF).contains(value) {
+                                let tail = after.dropFirst(1 + digits)
+                                let lowHex = tail.dropFirst(2).prefix(4)
+                                if tail.hasPrefix("\\u"), lowHex.count == 4,
+                                   let low = UInt32(lowHex, radix: 16),
+                                   (0xDC00...0xDFFF).contains(low),
+                                   let scalar = Unicode.Scalar(
+                                       0x10000 + ((value - 0xD800) << 10)
+                                           + (low - 0xDC00)) {
+                                    result.append(Character(scalar))
+                                    rest = tail.dropFirst(6)
+                                } else {
+                                    result.append(escaped)
+                                    rest = after.dropFirst()
+                                }
+                            } else if let scalar = Unicode.Scalar(value) {
+                                result.append(Character(scalar))
+                                rest = after.dropFirst(1 + digits)
+                            } else {
+                                result.append(escaped)
+                                rest = after.dropFirst()
+                            }
                         } else {
-                            result.append("u")
+                            result.append(escaped)
                             rest = after.dropFirst()
                         }
                     default:
