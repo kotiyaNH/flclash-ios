@@ -1,10 +1,10 @@
 # FlClash iOS 原型构建结果
 
 - 结论：❌ 未通过，见下方各步结果与日志尾部
-- run: https://github.com/kotiyaNH/flclash-ios/actions/runs/52485157516
-- 触发提交: 5f1009f17db8fc8824a73ea8123c7880d95a7d91
+- run: https://github.com/kotiyaNH/flclash-ios/actions/runs/52496774061
+- 触发提交: 874c2f42ee257073b865c5391459405ca484d843
 - runner: macos-26（GitHub 免费通道）
-- 时间（UTC）: 2026-12-29 09:13:04
+- 时间（UTC）: 2026-12-29 10:26:00
 - concord commit: 7305c410cbba7d09e75aef7f9e74c8cf85f375c3 2026-12-25 refactor(engine): save a host's profile as it was given
 
 ## 各步结果（skipped=前置失败未跑）
@@ -52,20 +52,20 @@ Non-fat file: /tmp/concord/target/aarch64-apple-ios/release/libconcord_ios.a is 
 ```
 geo tag=latest base=https://github.com/MetaCubeX/meta-rules-dat/releases/download include_asn=false
 total 23592
--rw-r--r--  1 runner  staff   7.3M Dec 29 09:12 Country.mmdb
--rw-r--r--  1 runner  staff    79B Dec 29 09:12 Country.mmdb.sha256sum
--rw-r--r--  1 runner  staff   4.2M Dec 29 09:12 GeoSite.dat
--rw-r--r--  1 runner  staff    78B Dec 29 09:12 GeoSite.dat.sha256sum
+-rw-r--r--  1 runner  staff   7.3M Dec 29 10:24 Country.mmdb
+-rw-r--r--  1 runner  staff    79B Dec 29 10:24 Country.mmdb.sha256sum
+-rw-r--r--  1 runner  staff   4.2M Dec 29 10:24 GeoSite.dat
+-rw-r--r--  1 runner  staff    78B Dec 29 10:24 GeoSite.dat.sha256sum
 fded1433834a974a398e7c8f2841246df152badbbb69264e4c14b24b98a63a66  Country.mmdb
 7c52dd8f1085a863529743896badb8a034b37b28f66f783dd62215b1f5c514e8  GeoSite.dat
 ```
 ## 验包与体积
 ```
-IPA bytes=27295217
+IPA bytes=27298503
 app 磁盘占用： 71M
 appex 磁盘占用： 69M
 主 App 二进制 bytes=2137976
-扩展二进制 bytes=60068680
+扩展二进制 bytes=60071352
 
 ✅ appex 在包内：Payload/FlClashPrototype.app/PlugIns/FlClashPrototypeTunnel.appex
 ```
@@ -88,18 +88,18 @@ appex 磁盘占用： 69M
    Compiling sendfd v0.4.5
    Compiling spin v0.12.3
    Compiling sealed v0.7.0
-   Compiling trait-variant v0.1.3
    Compiling bitfield-struct v0.12.1
-   Compiling atomic-shim v0.2.0
+   Compiling trait-variant v0.1.3
+   Compiling duplicate v2.0.1
+   Compiling byte_string v1.0.0
    Compiling wildmatch v2.7.0
+   Compiling atomic-shim v0.2.0
    Compiling lru_time_cache v0.11.11
    Compiling hex-literal v1.1.0
    Compiling md5 v0.8.1
-   Compiling duplicate v2.0.1
-   Compiling byte_string v1.0.0
-   Compiling shadowsocks v1.25.0 (/private/tmp/concord/vendor/shadowsocks)
    Compiling gotatun v0.10.2 (/private/tmp/concord/vendor/gotatun)
    Compiling russh v0.65.1
+   Compiling shadowsocks v1.25.0 (/private/tmp/concord/vendor/shadowsocks)
    Compiling easytier-core v2.7.0 (https://github.com/EasyTier/EasyTier?rev=2abb1676b475947e46c527b57acc5f296cb48482#2abb1676)
    Compiling concord-transport v0.1.1 (/private/tmp/concord/crates/transport)
    Compiling concord-net v0.1.1 (/private/tmp/concord/crates/net)
@@ -150,7 +150,7 @@ warning: concord-tsnet@0.1.1: once that is fixed, `touch crates/tsnet/build.rs`
    Compiling concord-controller v0.1.1 (/private/tmp/concord/crates/controller)
    Compiling concord-embed v0.1.1 (/private/tmp/concord/crates/embed)
    Compiling concord-ios v0.1.1 (/private/tmp/concord/bins/ios)
-    Finished `release` profile [optimized] target(s) in 21m 05s
+    Finished `release` profile [optimized] target(s) in 16m 52s
 ```
 ## core error 行摘录
 ```
@@ -174,10 +174,6 @@ SwiftDriver\ Compilation\ Requirements FlClashPrototype normal arm64 com.apple.x
     cd /Users/runner/work/flclash-ios/flclash-ios/prototype
     builtin-Swift-Compilation-Requirements -- /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc -module-name FlClashPrototype -O -whole-module-optimization -enforce-exclusivity\=checked @/Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.SwiftFileList -enable-bare-slash-regex -enable-experimental-feature DebugDescriptionMacro -sdk /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -target arm64-apple-ios17.0 -g -module-cache-path /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/ModuleCache.noindex -Xfrontend -serialize-debugging-options -swift-version 5 -I /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos -F /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos -c -num-threads 3 -Xcc -ivfsstatcache -Xcc /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/SDKStatCaches.noindex/iphoneos18.5-22F76-a529daf784b3616c7c04a36aeb7f5c05.sdkstatcache -output-file-map /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype-OutputFileMap.json -use-frontend-parseable-output -save-temps -no-color-diagnostics -serialize-diagnostics -emit-dependencies -emit-module -emit-module-path /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.swiftmodule -validate-clang-modules-once -clang-build-session-file /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/ModuleCache.noindex/Session.modulevalidation -Xcc -I/Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/swift-overrides.hmap -emit-const-values -Xfrontend -const-gather-protocols-file -Xfrontend /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype_const_extract_protocols.json -Xcc -iquote -Xcc /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/FlClashPrototype-generated-files.hmap -Xcc -I/Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/FlClashPrototype-own-target-headers.hmap -Xcc -I/Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/FlClashPrototype-all-target-headers.hmap -Xcc -iquote -Xcc /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/FlClashPrototype-project-headers.hmap -Xcc -I/Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/include -Xcc -I/Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/DerivedSources-normal/arm64 -Xcc -I/Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/DerivedSources/arm64 -Xcc -I/Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/DerivedSources -emit-objc-header -emit-objc-header-path /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype-Swift.h -working-directory /Users/runner/work/flclash-ios/flclash-ios/prototype -no-emit-module-separately-wmo
 
-SwiftMergeGeneratedHeaders /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/DerivedSources/FlClashPrototype-Swift.h /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype-Swift.h (in target 'FlClashPrototype' from project 'FlClashPrototype')
-    cd /Users/runner/work/flclash-ios/flclash-ios/prototype
-    builtin-swiftHeaderTool -arch arm64 /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype-Swift.h -o /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/DerivedSources/FlClashPrototype-Swift.h
-
 Copy /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.swiftmodule/arm64-apple-ios.swiftmodule /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.swiftmodule (in target 'FlClashPrototype' from project 'FlClashPrototype')
     cd /Users/runner/work/flclash-ios/flclash-ios/prototype
     builtin-copy -exclude .DS_Store -exclude CVS -exclude .svn -exclude .git -exclude .hg -resolve-src-symlinks -rename /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.swiftmodule /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.swiftmodule/arm64-apple-ios.swiftmodule
@@ -185,6 +181,10 @@ Copy /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Pr
 Copy /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.swiftmodule/arm64-apple-ios.swiftdoc /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.swiftdoc (in target 'FlClashPrototype' from project 'FlClashPrototype')
     cd /Users/runner/work/flclash-ios/flclash-ios/prototype
     builtin-copy -exclude .DS_Store -exclude CVS -exclude .svn -exclude .git -exclude .hg -resolve-src-symlinks -rename /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.swiftdoc /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.swiftmodule/arm64-apple-ios.swiftdoc
+
+SwiftMergeGeneratedHeaders /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/DerivedSources/FlClashPrototype-Swift.h /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype-Swift.h (in target 'FlClashPrototype' from project 'FlClashPrototype')
+    cd /Users/runner/work/flclash-ios/flclash-ios/prototype
+    builtin-swiftHeaderTool -arch arm64 /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype-Swift.h -o /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/DerivedSources/FlClashPrototype-Swift.h
 
 Copy /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.swiftmodule/arm64-apple-ios.abi.json /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.abi.json (in target 'FlClashPrototype' from project 'FlClashPrototype')
     cd /Users/runner/work/flclash-ios/flclash-ios/prototype
@@ -209,8 +209,8 @@ ProcessInfoPlistFile /Users/runner/work/flclash-ios/flclash-ios/prototype/build/
 ExtractAppIntentsMetadata (in target 'FlClashPrototype' from project 'FlClashPrototype')
     cd /Users/runner/work/flclash-ios/flclash-ios/prototype
     /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor --toolchain-dir /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain --module-name FlClashPrototype --sdk-root /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk --xcode-version 16F6 --platform-family iOS --deployment-target 17.0 --bundle-identifier com.lalve.livecontainer --output /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.app --target-triple arm64-apple-ios17.0 --binary-file /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.app/FlClashPrototype --dependency-file /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype_dependency_info.dat --stringsdata-file /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/ExtractedAppShortcutsMetadata.stringsdata --source-file-list /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.SwiftFileList --metadata-file-list /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/FlClashPrototype.DependencyMetadataFileList --static-metadata-file-list /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/FlClashPrototype.DependencyStaticMetadataFileList --swift-const-vals-list /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/Objects-normal/arm64/FlClashPrototype.SwiftConstValuesFileList --compile-time-extraction --deployment-aware-processing --validate-assistant-intents --no-app-shortcuts-localization
-2026-12-29 09:12:57.600 appintentsmetadataprocessor[49728:118656] Starting appintentsmetadataprocessor export
-2026-12-29 09:12:57.602 appintentsmetadataprocessor[49728:118656] warning: Metadata extraction skipped. No AppIntents.framework dependency found.
+2026-12-29 10:25:52.564 appintentsmetadataprocessor[42675:103716] Starting appintentsmetadataprocessor export
+2026-12-29 10:25:52.567 appintentsmetadataprocessor[42675:103716] warning: Metadata extraction skipped. No AppIntents.framework dependency found.
 
 CopySwiftLibs /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.app (in target 'FlClashPrototype' from project 'FlClashPrototype')
     cd /Users/runner/work/flclash-ios/flclash-ios/prototype
@@ -228,8 +228,8 @@ GenerateDSYMFile /Users/runner/work/flclash-ios/flclash-ios/prototype/build/deri
 AppIntentsSSUTraining (in target 'FlClashPrototype' from project 'FlClashPrototype')
     cd /Users/runner/work/flclash-ios/flclash-ios/prototype
     /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsnltrainingprocessor --infoplist-path /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.app/Info.plist --temp-dir-path /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/ssu --bundle-id com.lalve.livecontainer --product-path /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.app --extracted-metadata-path /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.app/Metadata.appintents --metadata-file-list /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Intermediates.noindex/FlClashPrototype.build/Release-iphoneos/FlClashPrototype.build/FlClashPrototype.DependencyMetadataFileList --archive-ssu-assets
-2026-12-29 09:12:57.825 appintentsnltrainingprocessor[49731:118665] Parsing options for appintentsnltrainingprocessor
-2026-12-29 09:12:57.826 appintentsnltrainingprocessor[49731:118665] No AppShortcuts found - Skipping.
+2026-12-29 10:25:52.756 appintentsnltrainingprocessor[42679:103724] Parsing options for appintentsnltrainingprocessor
+2026-12-29 10:25:52.758 appintentsnltrainingprocessor[42679:103724] No AppShortcuts found - Skipping.
 
 RegisterExecutionPolicyException /Users/runner/work/flclash-ios/flclash-ios/prototype/build/derived/Build/Products/Release-iphoneos/FlClashPrototype.app (in target 'FlClashPrototype' from project 'FlClashPrototype')
     cd /Users/runner/work/flclash-ios/flclash-ios/prototype
