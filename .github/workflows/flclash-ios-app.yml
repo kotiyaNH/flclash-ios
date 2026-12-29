@@ -226,6 +226,13 @@ jobs:
           # 显示名与版本定版
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName FlClash" "$APP/Info.plist" || \
             /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string FlClash" "$APP/Info.plist"
+          # ESign 重签按执行位识别 Mach-O：App/sqlite3 天生 0644 会漏签，
+          # 旧 ad-hoc seal 残留与主 App 不同 Team 会被 dyld 瞬杀。统一 755 并删旧 seal。
+          chmod 755 "$APP/Runner" "$APP/PlugIns/FlClashTunnel.appex/FlClashTunnel"
+          for fw in "$APP"/Frameworks/*.framework; do
+            chmod 755 "$fw/$(basename "$fw" .framework)" 2>/dev/null || true
+            rm -rf "$fw/_CodeSignature"
+          done
           rm -rf /tmp/Payload && mkdir -p /tmp/Payload
           cp -R "$APP" /tmp/Payload/FlClash.app
           (cd /tmp && zip -qr "$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa" Payload)
