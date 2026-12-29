@@ -20,6 +20,7 @@ class _IosAccessViewState extends m.State<IosAccessView> {
   final _domains = m.TextEditingController();
   String _dnsMode = 'fake-ip';
   int _mtu = 1400;
+  bool _killSwitch = true;
   bool _loaded = false;
 
   @override
@@ -31,12 +32,20 @@ class _IosAccessViewState extends m.State<IosAccessView> {
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
+    // DropdownButtonFormField asserts its value is one of the items, so
+    // a stored value outside the offered set (older build, manual edit)
+    // falls back to the default instead of crashing the page.
+    final dnsMode = prefs.getString(IosTunnelSettings.dnsModeKey);
+    final mtu = prefs.getInt(IosTunnelSettings.mtuKey);
     setState(() {
       _routes.text = prefs.getString(IosTunnelSettings.excludedRoutesKey) ?? '';
       _domains.text =
           prefs.getString(IosTunnelSettings.excludedDomainsKey) ?? '';
-      _dnsMode = prefs.getString(IosTunnelSettings.dnsModeKey) ?? 'fake-ip';
-      _mtu = prefs.getInt(IosTunnelSettings.mtuKey) ?? 1400;
+      _dnsMode = const {'fake-ip', 'redir-host', 'off'}.contains(dnsMode)
+          ? dnsMode!
+          : 'fake-ip';
+      _mtu = const {1280, 1400, 1500}.contains(mtu) ? mtu! : 1400;
+      _killSwitch = prefs.getBool(IosTunnelSettings.killSwitchKey) ?? true;
       _loaded = true;
     });
   }
@@ -50,6 +59,7 @@ class _IosAccessViewState extends m.State<IosAccessView> {
     );
     await prefs.setString(IosTunnelSettings.dnsModeKey, _dnsMode);
     await prefs.setInt(IosTunnelSettings.mtuKey, _mtu);
+    await prefs.setBool(IosTunnelSettings.killSwitchKey, _killSwitch);
     if (mounted) {
       m.ScaffoldMessenger.of(context).showSnackBar(
         const m.SnackBar(content: m.Text('已保存，下次开启隧道生效')),
@@ -81,6 +91,9 @@ class _IosAccessViewState extends m.State<IosAccessView> {
                 m.TextField(
                   controller: _routes,
                   maxLines: 4,
+                  // Refresh the kill-switch conflict hint below as the
+                  // excluded-routes text changes.
+                  onChanged: (_) => setState(() {}),
                   decoration: const m.InputDecoration(
                     labelText: '排除路由（每行一个 CIDR，如 192.168.0.0/16）',
                     border: m.OutlineInputBorder(),
@@ -132,6 +145,27 @@ class _IosAccessViewState extends m.State<IosAccessView> {
                   ],
                   onChanged: (v) => setState(() => _mtu = v ?? 1400),
                 ),
+                const m.SizedBox(height: 16),
+                m.SwitchListTile(
+                  contentPadding: m.EdgeInsets.zero,
+                  title: const m.Text('全流量锁定（防泄漏，默认开）'),
+                  subtitle: const m.Text(
+                    '连接中、重连和切换网络时，系统丢弃隧道外流量，'
+                    '不让它直连泄漏；手动断开后恢复直连。'
+                    '局域网（隔空投送/隔空播放等）、推送和蜂窝服务'
+                    '仍走系统直连，保证可用。'
+                    '注意：锁定开启时系统会忽略排除路由，两者只能选一——'
+                    '填了排除路由时本次启动优先排除路由、锁定不生效，'
+                    '清空排除路由后锁定自动恢复。排除域名不受影响。',
+                  ),
+                  value: _killSwitch,
+                  onChanged: (v) => setState(() => _killSwitch = v),
+                ),
+                if (_killSwitch && _routes.text.trim().isNotEmpty)
+                  const m.Text(
+                    '当前已填排除路由：保存后下次开启隧道将优先排除路由，'
+                    '全流量锁定不生效。',
+                  ),
                 const m.SizedBox(height: 24),
                 m.FilledButton(onPressed: _save, child: const m.Text('保存')),
               ],

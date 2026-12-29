@@ -97,7 +97,7 @@ import UIKit
           Task { result(await self.requestLocalNetworkPermission()) }
         case "openAppSettings":
           if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
+            _ = UIApplication.shared.open(url)
             result(true)
           } else {
             result(false)
@@ -295,6 +295,48 @@ import UIKit
                   "dnsMode"] {
         if let value = args[key] { config[key] = value }
       }
+      // Kill switch (includeAllNetworks, iOS 14+; deployment target is
+      // 17 so no availability guard): the system scopes connections to
+      // the tunnel and drops traffic while connecting / reasserting /
+      // handing over between networks, closing the leak windows the
+      // extension cannot (before its guard settings land, and while
+      // the tunnel is down for reconnect). It is not always-on: a
+      // manual disconnect restores direct traffic, and DHCP, captive
+      // portal, cellular-only services (VoLTE) and companion-device
+      // traffic always stay outside.
+      // Default on, user-toggleable (ios_access page). The three
+      // exclude* exceptions are set explicitly rather than relying on
+      // system defaults: local-network hosts (AirPlay/AirDrop/CarPlay,
+      // LAN services) bypass so they keep working, and APNs / cellular
+      // services (Wi-Fi Calling, MMS, Visual Voicemail) bypass per
+      // Apple guidance — routing APNs through the tunnel can delay or
+      // drop push notifications and iMessages.
+      // Conflict: with includeAllNetworks on, the system ignores the
+      // extension's excludedRoutes entirely. An explicit excludedRoutes
+      // list is a deliberate user choice, so it wins for that start:
+      // the kill switch is suppressed (never silently — the effective
+      // state goes to the extension for status/logs and back in the
+      // start result). excludedDomains are unaffected (DIRECT rules
+      // inside the tunnel).
+      let killSwitchRequested = args["includeAllNetworks"] as? Bool ?? true
+      let excludedRouteCount = (args["excludedRoutes"] as? [Any])?
+        .compactMap { $0 as? String }
+        .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        .count ?? 0
+      let killSwitchSuppressed = killSwitchRequested && excludedRouteCount > 0
+      let includeAllNetworks = killSwitchRequested && !killSwitchSuppressed
+      proto.includeAllNetworks = includeAllNetworks
+      proto.excludeLocalNetworks = true
+      proto.excludeAPNs = true
+      proto.excludeCellularServices = true
+      // Mutually exclusive with includeAllNetworks (system ignores it
+      // then); keep it off explicitly so the routing mode is unambiguous.
+      proto.enforceRoutes = false
+      config["includeAllNetworks"] = includeAllNetworks
+      config["killSwitchRequested"] = killSwitchRequested
+      if killSwitchSuppressed {
+        config["killSwitchSuppressedByExcludedRoutes"] = true
+      }
       proto.providerConfiguration = config
       manager.protocolConfiguration = proto
       manager.localizedDescription = "FlClash"
@@ -314,7 +356,16 @@ import UIKit
       while Date() < deadline {
         switch manager.connection.status {
         case .connected:
-          return ["ok": true, "status": "connected"]
+          var result: [String: Any] = [
+            "ok": true, "status": "connected",
+            "includeAllNetworks": includeAllNetworks,
+          ]
+          if killSwitchSuppressed {
+            result["warning"] = "已设置排除路由，本次启动全流量锁定"
+              + "（kill switch）不生效：系统在锁定开启时忽略排除路由，"
+              + "两者只能选一。清空排除路由后锁定自动恢复。"
+          }
+          return result
         case .connecting, .reasserting:
           sawConnecting = true
         case .invalid:

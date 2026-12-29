@@ -28,7 +28,7 @@ class IosCoreBackend extends CoreBackend {
   IosCoreBackend._();
 
   @override
-  late final CoreApi api = _IosCoreApi();
+  final CoreApi api = _IosCoreApi();
 
   int _revision = 0;
   @override
@@ -62,6 +62,7 @@ class IosTunnelSettings {
   static const excludedRoutesKey = 'ios.excludedRoutes';
   static const excludedDomainsKey = 'ios.excludedDomains';
   static const mtuKey = 'ios.mtu';
+  static const killSwitchKey = 'ios.killSwitch';
 
   static Future<Map<String, Object?>> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -75,6 +76,10 @@ class IosTunnelSettings {
       'excludedRoutes': lines(excludedRoutesKey),
       'excludedDomains': lines(excludedDomainsKey),
       'mtu': prefs.getInt(mtuKey) ?? 1400,
+      // Kill switch (NE includeAllNetworks), default on. AppDelegate
+      // suppresses it for a start that also carries excludedRoutes,
+      // which the system would otherwise ignore under the lock.
+      'includeAllNetworks': prefs.getBool(killSwitchKey) ?? true,
     };
   }
 }

@@ -22,7 +22,11 @@ import os
 ///   注入 DOMAIN-SUFFIX,…,DIRECT 规则置于 rules 最前，fake-ip 时
 ///   并入 fake-ip-filter 拿真实 IP；global/direct 模式不生效并警告)、
 ///   dnsMode(String fake-ip|redir-host|off，默认 fake-ip；off=不覆盖
-///   订阅 dns 配置，不是关 DNS，劫持照常，订阅 dns 缺失/关闭时警告)。
+///   订阅 dns 配置，不是关 DNS，劫持照常，订阅 dns 缺失/关闭时警告)、
+///   includeAllNetworks(Bool，主 App 定版的 kill switch 实际状态，
+///   默认开；与 excludedRoutes 系统互斥，有排除路由时主 App 抑制
+///   锁定并带 killSwitchSuppressedByExcludedRoutes=true，扩展只
+///   回读进 status.trafficGuard 与启动警告，不自行改协议属性)。
 ///   settings 内可带 logLevel(默认 warning)/sniffing(默认 false；
 ///   sniffing 只在启动时定版进喂核心 YAML 的 sniffer.enable——上游
 ///   config.patch 无此字段，热改 settings 命令明说须重启，不猜字段)。
@@ -182,6 +186,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 本次启动定版的 sniffing（已落 YAML sniffer.enable，status 回读；
     /// 热改不生效，须重启，见 handleSettings）。
     private var currentSniffing = false
+    /// 主 App 本次启动实际下发的 includeAllNetworks（kill switch，
+    /// status.trafficGuard 回读）。扩展自己改不了它（是
+    /// NETunnelProviderProtocol 的属性，主 App 保存配置时定版），
+    /// 这里只如实回读：nil=主 App 未下发（旧版主 App/原型 App），
+    /// 此时按系统默认关处理，泄漏窗口靠 guard 本身收窄。
+    private var currentIncludeAllNetworks: Bool?
+    /// kill switch 被 excludedRoutes 抑制（两者系统互斥，主 App
+    /// 让显式排除路由优先），status 与启动警告明示，不静默失效。
+    private var killSwitchSuppressed = false
     /// fail-closed guard 生效时刻（setTunnelNetworkSettings 完成）；
     /// 与 startedAt 之差即黑洞窗口时长，status.trafficGuard 回读。
     private var networkGuardAt: Date?
@@ -348,12 +361,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else {
             sniffingEnabled = false
         }
+        // kill switch 实际状态由主 App 在 NETunnelProviderProtocol 上
+        // 定版并经 providerConfiguration 回读（扩展改不了协议属性）：
+        // 开=系统在连接中/重连/切网时丢弃隧道外流量；被
+        // excludedRoutes 抑制时明说（系统在锁定开启时忽略排除路由，
+        // 主 App 让显式排除优先）；未下发=旧版主 App，按关如实回读。
+        // 先于下面摘键捕获 settings 兜底值。
+        let includeAllNetworks = Self.boolValue(
+            configValue("includeAllNetworks") ?? startupSettings["includeAllNetworks"])
         // mtu/workerThreads/excluded*/sniffing 不是核心 patch 项，从
         // settings 里摘掉，免得启动 patch 把它们当未知键刷 warning。
         for key in ["mtu", "workerThreads", "excludedRoutes", "excludedDomains",
-                    "dnsMode", "sniffing", "sniff"] {
+                    "dnsMode", "sniffing", "sniff", "includeAllNetworks"] {
             startupSettings.removeValue(forKey: key)
         }
+        let suppressed = Self.boolValue(
+            configValue("killSwitchSuppressedByExcludedRoutes")) == true
         stateLock.lock()
         currentMTU = mtuResult.mtu
         requestedWorkerThreads = workerResult.threads
@@ -362,7 +385,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         currentExcludedDomainCount = domainsResult.domains.count
         currentDNSMode = dnsModeResult.mode
         currentSniffing = sniffingEnabled
+        currentIncludeAllNetworks = includeAllNetworks
+        killSwitchSuppressed = suppressed
         stateLock.unlock()
+        if suppressed {
+            addWarning("全流量锁定（kill switch）本次未生效：已设置"
+                + "excludedRoutes，系统在锁定开启时忽略排除路由，"
+                + "两者只能选一，本次优先排除路由；清空排除路由后"
+                + "锁定自动恢复")
+        } else if includeAllNetworks == true {
+            appendStartupLine("全流量锁定（kill switch）已开启：连接中/"
+                + "重连/切网时系统丢弃隧道外流量（局域网、推送、"
+                + "蜂窝服务按系统例外直连）")
+        }
         for note in [mtuResult.note, workerResult.note, logLevelResult.note,
                      sniffingNote, routesResult.note, domainsResult.note,
                      dnsModeResult.note]
@@ -1159,6 +1194,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         dnsEnhancedMode = nil
         currentDNSMode = "fake-ip"
         currentSniffing = false
+        currentIncludeAllNetworks = nil
+        killSwitchSuppressed = false
         networkGuardAt = nil
         fallbackFailClosed = nil
         geoSeedStatus = [:]
@@ -2352,7 +2389,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     skipped.append("settings.testUrl 需要非空字符串，已跳过")
                 }
             case "mtu", "workerThreads", "excludedRoutes", "excludedDomains",
-                 "dnsMode":
+                 "dnsMode", "includeAllNetworks":
                 // 启动期参数：MTU 要重下 NE 设置+tun，worker 是 concord_start
                 // 参数，排除项要重建路由/规则，热改不了，明说须重启隧道。
                 skipped.append("settings.\(key) 只在启动时经 providerConfiguration 生效，改后重启隧道")
@@ -2785,6 +2822,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "fallback": fallbackFailClosed.map {
                 $0 ? "reject-fail-closed" : "empty-fail-open"
             } ?? "none",
+            // kill switch 实际状态（主 App 定版回读；未下发按关，
+            // suppressed=被 excludedRoutes 抑制、非用户关闭）。
+            "includeAllNetworks": currentIncludeAllNetworks ?? false,
+            "killSwitchSuppressedByExcludedRoutes": killSwitchSuppressed,
         ]
         if let networkGuardAt {
             trafficGuard["networkSettingsAt"] =
@@ -3349,7 +3390,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // 标点）转 punycode 也匹配不上真实 DNS 名，直接跳过。
                 let allowed = CharacterSet.alphanumerics
                     .union(CharacterSet(charactersIn: "-"))
-                guard !label.hasPrefix("-"), !label.hasSuffix("-"),
+                // 标签先限长再编码：punycode 的 UInt32 delta 运算对
+                // 超长标签会溢出陷阱崩扩展（一条坏排除域名不该杀隧道），
+                // 且真实 IDN 标签编码后本就 ≤63，原文超 63 直接跳过。
+                guard label.unicodeScalars.count <= 63,
+                      !label.hasPrefix("-"), !label.hasSuffix("-"),
                       label.unicodeScalars.allSatisfy({ allowed.contains($0) }),
                       let encoded = punycodeEncode(label) else {
                     return (nil, "IDN 标签不合法")

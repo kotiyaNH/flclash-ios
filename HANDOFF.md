@@ -1,5 +1,10 @@
 # HANDOFF
 
+## 2026-12-30 Swift 编译审计 + includeAllNetworks kill switch（待真机复验）
+- 审计：AppDelegate/PacketTunnelProvider/ConcordCore(+ConfigSanitizer) 本地 swiftc -parse 全过、桩模块 typecheck 全过（桩保真度有限，CI 首编为准）；无重复定义、无 iOS17+ API（部署目标 17，includeAllNetworks 14/excludeLocalNetworks 14.2/excludeAPNs·excludeCellularServices 16.4 均无需 availability 守卫）；仅警告为 NSLock 在 async 上下文（SWIFT_VERSION 5.0 下是警告，升 Swift 6 语言模式前须改 scoped locking）。修真问题：punycode 超长 IDN 标签 UInt32 溢出陷阱（先限 63）、ConcordCore 流首响应无 sub 时 handler 泄漏、AppDelegate open(url) 未用返回值警告。
+- kill switch：默认开 + 排除页开关（ios.killSwitch，下次开启生效）。AppDelegate 定版 proto.includeAllNetworks，excludeLocalNetworks/excludeAPNs/excludeCellularServices 显式 true（局域网/推送/蜂窝服务直连保可用），enforceRoutes 显式 false。与 excludedRoutes 系统互斥（锁定开时系统忽略排除路由）：有排除路由时优先排除、抑制锁定，启动结果 warning + 扩展 status.trafficGuard.includeAllNetworks/killSwitchSuppressedByExcludedRoutes + 启动警告明示，不静默。手动断开恢复直连（非 always-on，无 on-demand）；DHCP/强制门户/VoLTE/手表流量系统恒例外。原型 App TunnelManager 未同步（仍旧口径，待定是否跟）。
+- 验证：selfcheck 25/0/3；Dart 无本地 SDK 未 analyze，CI 为准。
+
 ## 2026-12-30 持续迭代第三批（待真机复验）
 - Dart：takeUsage 批次队列持久化去重（同 id 重放靠 DB、ack 只认队头、stop/reset 不丢批）、direct/node 分流（扩展 entries/分流总量/onlyProxy 探针/模式判定，无来源不编造）；日志级别别名折叠+按级过滤+去重按出现次数；connections 全字段安全映射；编辑器/MITM/Tailscale/按需连接/TUN 区 iOS 明说不支持，backend 不再假成功。
 - 隧道：sniffing 启动定版进 YAML sniffer.enable（热改明说重启）；fail-closed guard 提前下发网络设置、fallback 先 MATCH,REJECT；geo 四件套种子校验（MMDB 魔数+体积）缺失不崩。

@@ -495,6 +495,9 @@ final class ConcordCore: @unchecked Sendable {
                 streamResyncHandlers[sub] = onResync
             }
         } else {
+            // 首响应无 sub（形状异常）：handler 没迁走也要摘掉，
+            // 否则 pendingStreams 里永久泄漏一条。
+            pendingStreams.removeValue(forKey: requestID)
             pendingResyncHandlers.removeValue(forKey: requestID)
         }
         lock.unlock()
