@@ -165,6 +165,30 @@ def ios_plist_and_icon():
         "NSLocationWhenInUseUsageDescription":
             "FlClash 需要定位权限检测当前 Wi-Fi 名称，用于连接状态判断",
         "FlutterDeepLinkingEnabled": False,
+        # Static home-screen quick actions, shown before first launch;
+        # AppDelegate replaces them with dynamic items (localized labels
+        # + live status) once the app has run. Types must match
+        # AppDelegate.shortcut*Type.
+        "UIApplicationShortcutItems": [
+            {
+                "UIApplicationShortcutItemType": "flclash.shortcut.toggle",
+                "UIApplicationShortcutItemTitle": "开启/关闭",
+                "UIApplicationShortcutItemIconType":
+                    "UIApplicationShortcutIconTypePlay",
+            },
+            {
+                "UIApplicationShortcutItemType": "flclash.shortcut.start",
+                "UIApplicationShortcutItemTitle": "开启",
+                "UIApplicationShortcutItemIconType":
+                    "UIApplicationShortcutIconTypePlay",
+            },
+            {
+                "UIApplicationShortcutItemType": "flclash.shortcut.stop",
+                "UIApplicationShortcutItemTitle": "关闭",
+                "UIApplicationShortcutItemIconType":
+                    "UIApplicationShortcutIconTypePause",
+            },
+        ],
     })
     schemes = ["clash", "clashmeta", "flclash"]
     url_types = plist.get("CFBundleURLTypes") or []
@@ -202,6 +226,54 @@ def ios_plist_and_icon():
         "info": {"author": "xcode", "version": 1},
     }, indent=2) + "\n")
     print(f"patched {iconset} (Icon-1024.png from assets/images/icon.png)")
+
+    # Quick actions under the UIScene template are delivered to the
+    # scene delegate, not the app delegate: forward both the cold-launch
+    # item (connectionOptions) and warm performActionFor to AppDelegate.
+    scene = root / "ios/Runner/SceneDelegate.swift"
+    if not scene.exists():
+        print(f"FAILED: {scene} missing; flutter create template changed")
+        return 1
+    text = scene.read_text()
+    anchor = "class SceneDelegate: FlutterSceneDelegate {"
+    if anchor not in text:
+        print(f"FAILED: SceneDelegate anchor not found in {scene}:\n{text}")
+        return 1
+    if "handleShortcut" not in text:
+        scene.write_text(text.replace(anchor, anchor + """
+  override func scene(
+    _ scene: UIScene,
+    willConnectTo session: UISceneSession,
+    options connectionOptions: UIScene.ConnectionOptions
+  ) {
+    super.scene(scene, willConnectTo: session, options: connectionOptions)
+    if let item = connectionOptions.shortcutItem,
+       let delegate = UIApplication.shared.delegate as? AppDelegate {
+      delegate.handleShortcut(item)
+    }
+  }
+
+  override func windowScene(
+    _ windowScene: UIWindowScene,
+    performActionFor shortcutItem: UIApplicationShortcutItem,
+    completionHandler: @escaping (Bool) -> Void
+  ) {
+    if let delegate = UIApplication.shared.delegate as? AppDelegate {
+      delegate.handleShortcut(shortcutItem)
+    }
+    // FlutterSceneDelegate forwards to plugins and calls the handler.
+    super.windowScene(
+      windowScene, performActionFor: shortcutItem,
+      completionHandler: completionHandler)
+  }
+
+  override func sceneDidBecomeActive(_ scene: UIScene) {
+    super.sceneDidBecomeActive(scene)
+    // applicationDidBecomeActive is not called under UIScene.
+    (UIApplication.shared.delegate as? AppDelegate)?.refreshShortcuts()
+  }
+""", 1))
+        print(f"patched {scene} (quick action forwarding)")
     return 0
 
 
@@ -487,6 +559,253 @@ edit("lib/pages/editor_view.dart",
      "                  '配置请通过订阅更新或重新导入修改。'\n"
      "            : 'RustLib is not initialized',\n"
      "      );")
+
+# Fake switches on iOS: the tunnel extension strips/ignores the inbound
+# listeners (mixed port, allow-lan, external controller + secret/CORS,
+# proxy authentication), process lookup and minimize-on-exit, so showing
+# them only promises behaviour that never happens. Hide the whole
+# inbound section and the two stray toggles; values stay in config for
+# other platforms / backup restore.
+edit("lib/views/config/general.dart",
+     "          generateSection(\n"
+     "            title: appLocalizations.inbound,",
+     "          if (!system.isIOS)\n"
+     "            generateSection(\n"
+     "              title: appLocalizations.inbound,")
+# Re-indent the inbound section body to match its new nesting is cosmetic;
+# dart format in CI is not run, so only the closing paren needs care:
+# the section call already ends with `),` at section level, which now
+# closes the if-collection element unchanged.
+edit("lib/views/config/general.dart",
+     "      _appSettingToggle(\n"
+     "        title: (l) => l.minimizeOnExit,",
+     "      if (!system.isIOS)\n"
+     "        _appSettingToggle(\n"
+     "          title: (l) => l.minimizeOnExit,")
+edit("lib/views/config/general.dart",
+     "      const FindProcessItem(),",
+     "      if (!system.isIOS) const FindProcessItem(),")
+
+# Network page empty zones on iOS: options (TUN/interface, desktop only)
+# and outbound (keep-alive/routing-mark, desktop/Linux only) render as
+# titled sections with zero rows. The iOS TUN section above replaces
+# them; drop both empty sections.
+edit("lib/views/config/network.dart",
+     "        const NetworkOptionsSection(),",
+     "        if (!system.isIOS) const NetworkOptionsSection(),")
+edit("lib/views/config/network.dart",
+     "        generateSection(\n"
+     "          title: context.appLocalizations.outbound,",
+     "        if (!system.isIOS)\n"
+     "          generateSection(\n"
+     "            title: context.appLocalizations.outbound,")
+
+# About page: iOS builds are sideloaded, there is no in-app update
+# channel; hide the check-update button and the whole update section
+# (auto-check + channel are equally inert).
+edit("lib/views/about.dart",
+     "          generateSection(\n"
+     "            title: appLocalizations.update,",
+     "          if (!system.isIOS)\n"
+     "            generateSection(\n"
+     "              title: appLocalizations.update,")
+edit("lib/views/about.dart",
+     "          const SizedBox(height: 20),\n"
+     "          TonalButton(\n"
+     "            size: TonalButtonSize.bar,\n"
+     "            glyph: AppGlyphs.sync,\n"
+     "            label: appLocalizations.checkUpdate,\n"
+     "            onPressed: onCheckUpdate,\n"
+     "          ),",
+     "          if (!system.isIOS) ...[\n"
+     "            const SizedBox(height: 20),\n"
+     "            TonalButton(\n"
+     "              size: TonalButtonSize.bar,\n"
+     "              glyph: AppGlyphs.sync,\n"
+     "              label: appLocalizations.checkUpdate,\n"
+     "              onPressed: onCheckUpdate,\n"
+     "            ),\n"
+     "          ],")
+
+# Follow-system color: dynamic_color has no iOS accent, so the seed fell
+# back to the fixed brand red. Ask AppDelegate for the real system
+# accent (UIColor.systemBlue resolved for the appearance) instead.
+edit("lib/bootstrap.dart",
+     "    try {\n"
+     "      accentColor = await DynamicColorPlugin.getAccentColor();",
+     "    try {\n"
+     "      accentColor = Platform.isIOS\n"
+     "          ? await const MethodChannel('com.follow.clash/app')\n"
+     "              .invokeMethod<int>('getAccentColor')\n"
+     "              .then((value) => value == null ? null : Color(value))\n"
+     "          : await DynamicColorPlugin.getAccentColor();")
+
+# Fonts: the Rust native font list is not in the iOS package, so the
+# picker only ever showed Default. AppDelegate returns UIFont family
+# names, which Flutter resolves by name on iOS.
+edit("lib/common/system_fonts.dart",
+     "import 'package:fl_clash/enum/enum.dart';",
+     "import 'dart:io' show Platform;\n\n"
+     "import 'package:fl_clash/enum/enum.dart';\n"
+     "import 'package:flutter/services.dart' show MethodChannel;")
+edit("lib/common/system_fonts.dart",
+     "    return await systemFontFamiliesReader();",
+     "    if (Platform.isIOS) {\n"
+     "      return await const MethodChannel('com.follow.clash/app')\n"
+     "              .invokeListMethod<String>('getFontFamilies') ??\n"
+     "          const [];\n"
+     "    }\n"
+     "    return await systemFontFamiliesReader();")
+
+# Quick actions: initShortcuts is already called at startup, but the
+# app plugin instance is Android-only, so iOS never sent the labels.
+# Enabling it on iOS is safe: AppDelegate answers the app channel
+# subset and returns nil for the rest.
+edit("lib/plugins/app.dart",
+     "final app = system.isAndroid ? App() : null;",
+     "final app = (system.isAndroid || system.isIOS) ? App() : null;")
+
+# Plain-text editor fallback: CodeForge documents are Rust ropes, absent
+# on iOS, so every editor page was a dead end. On iOS a document carries
+# plain text instead (openFile/fromText/fromUtf8 skip the rope), and
+# EditorPage edits it with a plain TextField under the same
+# load/save/dirty/onPop contract. No highlighting/find/schema, and very
+# large files scroll slowly, but config/script/provider/override text
+# is viewable and editable.
+edit("plugins/code_forge/lib/code_forge/controller/document.dart",
+     "  final Rope _rope;\n  final String? _text;",
+     "  // Null on iOS, where the Rust rope is not in the package and the\n"
+     "  // document carries plain text in _text instead.\n"
+     "  final Rope? _rope;\n"
+     "  final String? _text;\n\n"
+     "  String? get plainText => _text;")
+edit("plugins/code_forge/lib/code_forge/controller/document.dart",
+     "  static Future<CodeForgeDocument> openFile(String path) async {\n"
+     "    try {",
+     "  static Future<CodeForgeDocument> openFile(String path) async {\n"
+     "    if (Platform.isIOS) {\n"
+     "      return CodeForgeDocument._(null, await File(path).readAsString());\n"
+     "    }\n"
+     "    try {")
+edit("plugins/code_forge/lib/code_forge/controller/document.dart",
+     "  static Future<CodeForgeDocument> fromUtf8(Uint8List bytes) async {\n"
+     "    try {",
+     "  static Future<CodeForgeDocument> fromUtf8(Uint8List bytes) async {\n"
+     "    if (Platform.isIOS) {\n"
+     "      return CodeForgeDocument._(null, utf8.decode(bytes));\n"
+     "    }\n"
+     "    try {")
+edit("plugins/code_forge/lib/code_forge/controller/document.dart",
+     "  static Future<CodeForgeDocument> fromText(String text) async {\n"
+     "    if (text.length < backgroundTextLength) {",
+     "  static Future<CodeForgeDocument> fromText(String text) async {\n"
+     "    if (Platform.isIOS) {\n"
+     "      return CodeForgeDocument._(\n"
+     "        null,\n"
+     "        CodeForgeController.normalizeLineBreaks(text),\n"
+     "      );\n"
+     "    }\n"
+     "    if (text.length < backgroundTextLength) {")
+edit("plugins/code_forge/lib/code_forge/controller/document.dart",
+     "  void dispose() => _rope.dispose();",
+     "  void dispose() => _rope?.dispose();")
+edit("plugins/code_forge/lib/code_forge/controller.dart",
+     "    _replaceDocument(document._rope.snapshot(), cachedText: document._text);",
+     "    _replaceDocument(document._rope!.snapshot(), cachedText: document._text);")
+edit("plugins/code_forge/lib/code_forge/controller.dart",
+     "    if (_rope.sameText(document._rope)) return false;",
+     "    if (_rope.sameText(document._rope!)) return false;")
+edit("plugins/code_forge/lib/code_forge/controller.dart",
+     "    _replaceRope(document._rope.snapshot(), _selection);",
+     "    _replaceRope(document._rope!.snapshot(), _selection);")
+
+edit("lib/pages/editor.dart",
+     "import 'editor_view.dart';",
+     "import 'package:fl_clash/views/ios_access.dart';\n\n"
+     "import 'editor_view.dart';")
+edit("lib/pages/editor.dart",
+     "  CodeForgeDocument? _heldDocument;",
+     "  CodeForgeDocument? _heldDocument;\n"
+     "  TextEditingController? _plainController;\n"
+     "  String? _plainInitial;\n\n"
+     "  // iOS edits plain text (see IosPlainTextEditor); the CodeForge\n"
+     "  // controller never exists there.\n"
+     "  bool get _plain => system.isIOS;")
+edit("lib/pages/editor.dart",
+     "  bool get _isDirty {\n"
+     "    final controller = _editor?.controller;\n"
+     "    return controller != null &&\n"
+     "        (controller.isModified || _titleController.text != widget.title);\n"
+     "  }",
+     "  bool get _isDirty {\n"
+     "    if (_plain) {\n"
+     "      return _plainController != null &&\n"
+     "          (_plainController!.text != _plainInitial ||\n"
+     "              _titleController.text != widget.title);\n"
+     "    }\n"
+     "    final controller = _editor?.controller;\n"
+     "    return controller != null &&\n"
+     "        (controller.isModified || _titleController.text != widget.title);\n"
+     "  }")
+edit("lib/pages/editor.dart",
+     "    if (!isEditorNativeReady) {\n      return;\n    }",
+     "    if (!isEditorNativeReady && !_plain) {\n      return;\n    }")
+edit("lib/pages/editor.dart",
+     "        content != oldWidget.content &&\n"
+     "        isEditorNativeReady) {",
+     "        content != oldWidget.content &&\n"
+     "        (isEditorNativeReady || _plain)) {")
+edit("lib/pages/editor.dart",
+     "  void _show(CodeForgeDocument document) {\n"
+     "    final previous = _document;",
+     "  void _show(CodeForgeDocument document) {\n"
+     "    final previous = _document;\n"
+     "    if (_plain) {\n"
+     "      final text = document.plainText ?? '';\n"
+     "      _plainInitial = text;\n"
+     "      // widget.edit lands as an unsaved change, as on other platforms.\n"
+     "      (_plainController ??= TextEditingController()\n"
+     "            ..addListener(_syncBarState))\n"
+     "          .text = widget.edit?.call(text) ?? text;\n"
+     "    }")
+edit("lib/pages/editor.dart",
+     "    _document?.dispose();\n    _heldDocument?.dispose();",
+     "    _document?.dispose();\n"
+     "    _heldDocument?.dispose();\n"
+     "    _plainController?.dispose();")
+edit("lib/pages/editor.dart",
+     "    final controller = _editor?.controller;\n"
+     "    if (controller == null) return back;",
+     "    final controller = _editor?.controller;\n"
+     "    if (controller == null && !_plain) return back;")
+edit("lib/pages/editor.dart",
+     "      controller.readOnly = readOnly || saving;",
+     "      controller?.readOnly = readOnly || saving;")
+edit("lib/pages/editor.dart",
+     "      if (controller.hasPendingEdits) await controller.waitForEdits();",
+     "      if (controller?.hasPendingEdits ?? false) {\n"
+     "        await controller!.waitForEdits();\n"
+     "      }")
+edit("lib/pages/editor.dart",
+     "      final body = _EditedContent(controller);",
+     "      final body = _plain\n"
+     "          ? _TextContent(_plainController?.text ?? '')\n"
+     "          : _EditedContent(controller!);")
+edit("lib/pages/editor.dart",
+     "                    onPressed: isReady ? _handleSearch : null,",
+     "                    onPressed: isReady && !_plain ? _handleSearch : null,")
+edit("lib/pages/editor.dart",
+     "                body: AbsorbPointer(\n"
+     "                  absorbing: _saving,\n"
+     "                  child: EditorView(",
+     "                body: AbsorbPointer(\n"
+     "                  absorbing: _saving,\n"
+     "                  child: _plain\n"
+     "                      ? IosPlainTextEditor(\n"
+     "                          controller: _plainController,\n"
+     "                          readOnly: readOnly || _saving,\n"
+     "                        )\n"
+     "                      : EditorView(")
 
 if failures:
     print("\nFAILED anchors:")

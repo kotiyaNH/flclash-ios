@@ -174,6 +174,62 @@ class _IosAccessViewState extends m.State<IosAccessView> {
   }
 }
 
+/// Plain-text fallback editor for iOS, where the CodeForge/Rust editor
+/// core is not in the package. EditorPage (patched by apply_overlay.py)
+/// drives it with the same load/save/dirty contract as the real editor;
+/// there is no syntax highlighting, find, or schema completion, and very
+/// large files will scroll slowly, but viewing and editing config,
+/// script, provider and override text works instead of a dead end.
+class IosPlainTextEditor extends m.StatelessWidget {
+  const IosPlainTextEditor({
+    super.key,
+    required this.controller,
+    required this.readOnly,
+  });
+
+  /// Null while the document is still loading.
+  final m.TextEditingController? controller;
+  final bool readOnly;
+
+  @override
+  m.Widget build(m.BuildContext context) {
+    final controller = this.controller;
+    if (controller == null) {
+      return const m.Center(child: m.CircularProgressIndicator());
+    }
+    final large = controller.text.length > 512 * 1024;
+    return m.Column(
+      children: [
+        if (large)
+          const m.Padding(
+            padding: m.EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: m.Text('文件较大，纯文本编辑可能卡顿，请谨慎修改。'),
+          ),
+        m.Expanded(
+          child: m.TextField(
+            controller: controller,
+            readOnly: readOnly,
+            expands: true,
+            maxLines: null,
+            minLines: null,
+            keyboardType: m.TextInputType.multiline,
+            textInputAction: m.TextInputAction.newline,
+            autocorrect: false,
+            enableSuggestions: false,
+            smartDashesType: m.SmartDashesType.disabled,
+            smartQuotesType: m.SmartQuotesType.disabled,
+            style: const m.TextStyle(fontFamily: 'Menlo', fontSize: 13),
+            decoration: const m.InputDecoration(
+              border: m.InputBorder.none,
+              contentPadding: m.EdgeInsets.all(16),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// Explicit unsupported page for features with no iOS equivalent.
 /// Entries that would otherwise open a working-looking page whose
 /// actions silently do nothing (MITM, Tailscale, on-demand rules,

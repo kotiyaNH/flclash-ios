@@ -120,12 +120,22 @@ JSON-RPC 口径（`crates/proto/src/registry.rs` 方法表、`crates/message` �
 | cmd | 额外请求字段 | 响应（顶层平铺） | 核心 RPC |
 |---|---|---|---|
 | `status` | — | `{running, coreStarted, name, mtu, mode?, settings?, selectedProxies?, warnings?, startedAt?, uptimeSeconds?, engine?, traffic?, connections}` | 缓存 |
-| `traffic` | — | `{up, down, totalUp, totalDown}`（字节/秒、累计）；无样本全 0 | `traffic.watch` 缓存 |
-| `logs` | `limit?`（默认 200，上限 500） | `{logs:[String]}`（环形 500 行、单行截断 1024 字符） | `log.watch` 缓存 |
+| `traffic` | `onlyProxy?` | 全量 `{up, down, totalUp, totalDown, onlyProxy:false, splitKnown, proxyUp?, proxyDown?, directUp?, directDown?}`（字节/秒、累计；有 onlyProxy 样本且不超全量才附分流总量）；`onlyProxy:true` 回代理分流同四字段，无样本回 `ok:false` 不拿未过滤总量冒充 | `traffic.watch` 双订阅缓存（全量 + `onlyProxy:true`，后者订不上不降级未过滤） |
+| `logs` | `limit?`（默认 200，上限 500）、`level?` | `{logs:[String], entries:[{level,time,text,source}], startupLogs:[String], startupEntries:[{level,time,text,source:"startup",stage?}]}`（环形 500、单行截断 1024；level 按级过滤、未知级保留） | `log.watch` 结构化缓存 + 启动打点 |
+| `providers`（别名 `providerList`/`provider.list`） | `limit?`（默认/上限 512） | `{providers:[…], total, truncated}` | `provider.list` |
+| `provider`（别名 `provider.get`） | `name` | `{provider:{…}|null, found, …ProviderInfo 平铺}`；未找到 `found:false` 不报错 | `provider.get {name}` |
+| `updateProvider`（别名 `provider.update`） | `name` | `{name, updated:true, …}` | `provider.update {name}`（RPC 超时 120s） |
+| `sideLoadProvider`（别名 `provider.sideLoad`） | `name`, `data`（≤8MB） | `{name, sideLoaded:true, bytes}` | `provider.sideLoad {name,data}` |
+| `providerHealthCheck`（别名 `provider.healthCheck`） | `name`, `url?`, `timeout?` | `{name, healthChecked:true, …}` | `provider.healthCheck {name,…}`（RPC 超时 120s） |
+| `rules`（别名 `ruleList`/`rule.list`） | `limit?`（默认 2000，上限 10000）、`offset?` | `{rules:[…], total, shown, offset, limit, truncated}` | `rule.list` |
+| `updateGeo`（别名 `geo.update`） | `kind`/`type`/`name`（MMDB/ASN/GEOSITE，geoip/geosite 等别名归一） | `{type, updated:true}` | `geo.update {type}`（RPC 超时 180s） |
+| `clearDnsCache`（别名 `dns.clearCache`） | `flushFakeIp?` | `{cleared:true, flushedFakeIp}` | `dns.clearCache`（+可选 `dns.flushFakeIp`，第二步失败整单报错并说明缓存已清） |
+| `flushFakeIp`（别名 `dns.flushFakeIp`） | — | `{flushed:true}` | `dns.flushFakeIp` |
+| `proxyDefinition`（别名 `proxy.definition`） | `name` | `{name, found, proxy:{…}|null, definition:同}`；未找到 `found:false` | `proxy.definition {name}` |
 | `proxies` | — | `proxy.groups` 原样 `{order, groups, nodes}` | `proxy.groups` |
 | `select` | `group`, `name` | `{changed, seq, group, name}`；`name` 空串 = 清除选择 | `proxy.select {group, proxy}` |
 | `mode` | `mode?`（rule\|global\|direct） | `{mode, seq?}`；无参查询核心真值 | `config.patch {mode}` / `config.general` |
-| `connections` | — | `{connections:[…], total, truncated, uploadTotal?, downloadTotal?}`（缓存上限 512，响应上限 256） | `connection.watch` 缓存（未订上时按需补订） |
+| `connections` | `limit?`（默认 256，上限 512）、`offset?` | `{connections:[…], total, shown, offset, limit, truncated, responseTruncated, cacheDropped, uploadTotal?, downloadTotal?}`（缓存上限 512；无 offset 回最新 limit 条，带 offset 按插入序分页 `offset+=shown`；`truncated`=本页未回全或缓存淘汰过） | `connection.watch` 缓存（未订上时按需补订） |
 | `closeConnection` | `id`（字符串/数字原样透传） | `{closed:1, id}` | `connection.close {ids:[id]}` |
 | `closeAllConnections` | — | `{closedAll:true, closed:N}` | `connection.close {all:true}` |
 | `delay` | `name?` 单节点或 `group?` 整组，`url?`，`timeout?`（毫秒，默认 5000，钳制 100–30000），`expected?` | 单节点 `{name, value, results:[…]}`；整组 `{group, results:[{name, value, error?, url?}]}`；value 毫秒，-1 超时，-2 失败 | `delay.test {proxy,url?,timeout?,expected?}` 逐节点并发上限 4（整组先 `proxy.groups` 展开成员，默认 url 用组 testUrl） |
@@ -150,7 +160,11 @@ YAML 的 `sniffer.enable`（订阅段其余字段保留、无段注入规范段�
 `dnsMode`（String fake-ip/redir-host/off，默认 fake-ip）。
 `status` 回读 `mtu/workerThreads/workerThreadsRequested/logLevel/
 dnsMode/dnsEnhancedMode/excludedRouteCount/excludedDomainCount/streams`
-（各流 events/unparsed/lastEventAt/lastKeys 诊断）。
+（各流 events/unparsed/lastEventAt/lastKeys 诊断，含 trafficProxy）、
+`proxyTraffic`（onlyProxy 样本，有才带）、`connectionsDropped`。
+下载类转发命令（updateProvider/providerHealthCheck/updateGeo）RPC
+超时 120–180s，主 App 通道若仍 15s 超时会在下载完成前先报超时
+（扩展侧操作继续），主 App 须对这几条放宽超时。
 
 ## 已知风险 / 未验点
 

@@ -1,5 +1,11 @@
 # HANDOFF
 
+## 2026-12-30 功能复刻缺口清单（三路审计，修高影响中）
+- 真可用主干：启停/模式/选节点/测速/流量/连接/日志/用量总量/订阅导入更新/附加规则/patch覆盖/http+file provider内联/备份WebDAV/主题手动色/排序名称。
+- 假（P0修）：preview/validate恒过、providers list/update/sideLoad、inspectRuleSet不下载、dumpRuleSet/updateGeo/clearDnsCache空成功、onlyStatisticsProxy隧道不读、sniffer被settings写死false覆盖、externalController/auth/mixedPort/allowLan/findProcess/minimizeOnExit开关无效、跟随系统色回退固定红、ruleList恒空、validateProxies/Filters恒空、trustInbounds无效、恢复后可能不重应用、geo自动更新被清洗强制关。
+- 缺/死路：内置编辑器全死（配置/script/provider/覆盖）、script执行抛错、age解密、proxyDefinition恒null（加入本地代理死）、离线代理页空、出口IP/服务状态/DNS查询段空、用量维度空+分流无数据、快捷方式/AppIntents/Widget全无、后台自动更新无BGTask、字体列表只剩默认、网络页空区、iOS设置不进备份、每应用排除/Tailscale/MITM/进程规则平台无解明说。
+- 修法：preview真compose、隧道转发provider/rule/geo/dns命令、假开关iOS隐藏、proxyDefinition查表、离线列表、delay种子、accent色/UIFont/长按快捷方式、纯文本编辑器兜底。
+
 ## 2026-12-30 Swift 编译审计 + includeAllNetworks kill switch（待真机复验）
 - 审计：AppDelegate/PacketTunnelProvider/ConcordCore(+ConfigSanitizer) 本地 swiftc -parse 全过、桩模块 typecheck 全过（桩保真度有限，CI 首编为准）；无重复定义、无 iOS17+ API（部署目标 17，includeAllNetworks 14/excludeLocalNetworks 14.2/excludeAPNs·excludeCellularServices 16.4 均无需 availability 守卫）；仅警告为 NSLock 在 async 上下文（SWIFT_VERSION 5.0 下是警告，升 Swift 6 语言模式前须改 scoped locking）。修真问题：punycode 超长 IDN 标签 UInt32 溢出陷阱（先限 63）、ConcordCore 流首响应无 sub 时 handler 泄漏、AppDelegate open(url) 未用返回值警告。
 - kill switch：默认开 + 排除页开关（ios.killSwitch，下次开启生效）。AppDelegate 定版 proto.includeAllNetworks，excludeLocalNetworks/excludeAPNs/excludeCellularServices 显式 true（局域网/推送/蜂窝服务直连保可用），enforceRoutes 显式 false。与 excludedRoutes 系统互斥（锁定开时系统忽略排除路由）：有排除路由时优先排除、抑制锁定，启动结果 warning + 扩展 status.trafficGuard.includeAllNetworks/killSwitchSuppressedByExcludedRoutes + 启动警告明示，不静默。手动断开恢复直连（非 always-on，无 on-demand）；DHCP/强制门户/VoLTE/手表流量系统恒例外。原型 App TunnelManager 未同步（仍旧口径，待定是否跟）。

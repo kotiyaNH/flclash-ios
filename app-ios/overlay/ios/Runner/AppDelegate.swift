@@ -1,3 +1,4 @@
+import AppIntents
 import Flutter
 import Network
 import NetworkExtension
@@ -5,6 +6,9 @@ import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  /// App Intents run without a scene; they reach the tunnel through here.
+  static weak var shared: AppDelegate?
+
   private let providerBundleIdentifier = "com.lalve.livecontainer.tunnel"
   private let managerLock = NSLock()
   private var manager: NETunnelProviderManager?
@@ -21,12 +25,131 @@ import UIKit
   private var linkChannel: FlutterMethodChannel?
   private var pendingLinks: [String] = []
   private var linksTaken = false
+  // The same link can be delivered twice (scene + app delegate, or a
+  // cold-launch URL context repeated warm); importing twice would stack
+  // two confirmation dialogs for one tap.
+  private var lastLink: String?
+  private var lastLinkAt = Date.distantPast
+
+  // Home-screen quick actions (long-press icon). Labels arrive from Dart
+  // via initShortcuts (same payload Android uses); until then the static
+  // Info.plist items apply. Types are shared with the plist step in
+  // apply_overlay.py.
+  static let shortcutToggleType = "flclash.shortcut.toggle"
+  static let shortcutStartType = "flclash.shortcut.start"
+  static let shortcutStopType = "flclash.shortcut.stop"
+  private var shortcutLabels = ["toggle": "开启/关闭", "start": "开启", "stop": "关闭"]
 
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
-    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+    AppDelegate.shared = self
+    let launched = super.application(
+      application, didFinishLaunchingWithOptions: launchOptions)
+    // Cold launch from a quick action (non-scene path; the scene path is
+    // SceneDelegate, patched in by apply_overlay.py).
+    if let item = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
+      handleShortcut(item)
+    }
+    refreshShortcuts()
+    return launched
+  }
+
+  override func application(
+    _ application: UIApplication,
+    performActionFor shortcutItem: UIApplicationShortcutItem,
+    completionHandler: @escaping (Bool) -> Void
+  ) {
+    handleShortcut(shortcutItem)
+    completionHandler(true)
+  }
+
+  /// Start/stop/toggle from a quick action, without Dart: stop goes
+  /// through the same serialized path as the channel; start reuses the
+  /// saved providerConfiguration (the last config Dart applied), exactly
+  /// like toggling the VPN in system Settings. With no saved config
+  /// there is nothing to start, so the launch itself is the result and
+  /// the user lands in the app to pick a profile. Dart re-reads tunnel
+  /// status on resume, so its UI converges with what happened here.
+  func handleShortcut(_ item: UIApplicationShortcutItem) {
+    let type = item.type
+    Task { await self.performShortcut(type: type) }
+  }
+
+  /// Shared by quick actions and App Intents (Shortcuts/Siri/Spotlight).
+  func performShortcut(type: String) async {
+    switch type {
+    case AppDelegate.shortcutStopType:
+      _ = await stopTunnel()
+    case AppDelegate.shortcutStartType:
+      await startSavedTunnel()
+    case AppDelegate.shortcutToggleType:
+      if let manager = await loadManager(),
+         manager.connection.status == .connected
+           || manager.connection.status == .connecting
+           || manager.connection.status == .reasserting {
+        _ = await stopTunnel()
+      } else {
+        await startSavedTunnel()
+      }
+    default:
+      break
+    }
+    refreshShortcuts()
+  }
+
+  func startSavedTunnel() async {
+    await serialized {
+      guard let manager = await self.loadManager(),
+            let proto = manager.protocolConfiguration
+              as? NETunnelProviderProtocol,
+            let yaml = proto.providerConfiguration?["configYAML"] as? String,
+            !yaml.isEmpty
+      else { return }
+      let status = manager.connection.status
+      guard status == .disconnected || status == .invalid else { return }
+      if !manager.isEnabled {
+        manager.isEnabled = true
+        try? await manager.saveToPreferences()
+        try? await manager.loadFromPreferences()
+      }
+      try? manager.connection.startVPNTunnel()
+    }
+  }
+
+  /// Dynamic quick actions replace the static plist ones once set, so
+  /// they can carry the localized labels and the live tunnel state.
+  func refreshShortcuts() {
+    Task { @MainActor in
+      let manager = await self.loadManager()
+      let status = manager?.connection.status
+      let running = status == .connected || status == .connecting
+        || status == .reasserting
+      let hasConfig = ((manager?.protocolConfiguration
+        as? NETunnelProviderProtocol)?.providerConfiguration?["configYAML"]
+        as? String)?.isEmpty == false
+      UIApplication.shared.shortcutItems = [
+        UIApplicationShortcutItem(
+          type: AppDelegate.shortcutToggleType,
+          localizedTitle: self.shortcutLabels["toggle"] ?? "开启/关闭",
+          localizedSubtitle: running ? "已连接，点按断开" : "已断开，点按连接",
+          icon: UIApplicationShortcutIcon(systemImageName: "power"),
+          userInfo: nil),
+        UIApplicationShortcutItem(
+          type: AppDelegate.shortcutStartType,
+          localizedTitle: self.shortcutLabels["start"] ?? "开启",
+          localizedSubtitle: hasConfig ? nil : "先在应用内选择配置",
+          icon: UIApplicationShortcutIcon(systemImageName: "play.fill"),
+          userInfo: nil),
+        UIApplicationShortcutItem(
+          type: AppDelegate.shortcutStopType,
+          localizedTitle: self.shortcutLabels["stop"] ?? "关闭",
+          localizedSubtitle: nil,
+          icon: UIApplicationShortcutIcon(systemImageName: "stop.fill"),
+          userInfo: nil),
+      ]
+    }
   }
 
   override func application(
@@ -52,9 +175,17 @@ import UIKit
         switch call.method {
         case "start":
           let args = call.arguments as? [String: Any] ?? [:]
-          Task { result(await self.startTunnel(args)) }
+          Task {
+            let value = await self.startTunnel(args)
+            self.refreshShortcuts()
+            result(value)
+          }
         case "stop":
-          Task { result(await self.stopTunnel()) }
+          Task {
+            let value = await self.stopTunnel()
+            self.refreshShortcuts()
+            result(value)
+          }
         case "command":
           let args = call.arguments as? [String: Any] ?? [:]
           Task { result(await self.command(args)) }
@@ -83,7 +214,12 @@ import UIKit
       app.setMethodCallHandler { [weak self] call, result in
         switch call.method {
         case "getDeviceInfo":
-          result(["sdkInt": 17, "isTelevision": false])
+          // Real iOS major version (the sdkInt analog), not a constant:
+          // core.init and version gates must see the actual system.
+          let major = Int(
+            UIDevice.current.systemVersion.split(separator: ".").first ?? "")
+            ?? 17
+          result(["sdkInt": major, "isTelevision": false])
         case "getDeviceNames":
           result([UIDevice.current.name])
         case "getPackages", "getChinaPackageNames":
@@ -102,7 +238,37 @@ import UIKit
           } else {
             result(false)
           }
-        case "tip", "initShortcuts", "updateExcludeFromRecents",
+        case "initShortcuts":
+          if let args = call.arguments as? [String: Any] {
+            for key in ["toggle", "start", "stop"] {
+              if let label = args[key] as? String, !label.isEmpty {
+                self?.shortcutLabels[key] = label
+              }
+            }
+          }
+          self?.refreshShortcuts()
+          result(true)
+        case "getAccentColor":
+          // iOS has no user accent-color setting (that is macOS); the
+          // system accent is systemBlue, resolved for the current
+          // appearance. Returning it lets "follow system" seed from the
+          // real system color instead of the fixed brand red.
+          let color = UIColor.systemBlue.resolvedColor(
+            with: UITraitCollection.current)
+          var red: CGFloat = 0, green: CGFloat = 0
+          var blue: CGFloat = 0, alpha: CGFloat = 0
+          color.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+          result(
+            (Int(alpha * 255) << 24) | (Int(red * 255) << 16)
+              | (Int(green * 255) << 8) | Int(blue * 255))
+        case "getFontFamilies":
+          // UIFont family names Flutter can resolve by name; dot-prefixed
+          // families are private system internals.
+          result(
+            UIFont.familyNames
+              .filter { !$0.hasPrefix(".") }
+              .sorted())
+        case "tip", "updateExcludeFromRecents",
              "setBootRestore", "clearDownloads", "moveTaskToBack":
           result(true)
         case "isBootRestoreEnabled", "hasRootAccess":
@@ -118,13 +284,60 @@ import UIKit
     }
   }
 
-  private func handleIncomingLink(_ url: URL) {
-    guard ["clash", "clashmeta", "flclash"].contains(url.scheme?.lowercased() ?? "")
-    else { return }
-    if linksTaken, let linkChannel {
-      linkChannel.invokeMethod("link", arguments: url.absoluteString)
+  /// Internal, not private: SceneDelegate forwards scene-delivered
+  /// links here (UIScene never calls application(_:open:options:)).
+  func handleIncomingLink(_ url: URL) {
+    let link: String
+    if url.isFileURL {
+      // Opened config file (CFBundleDocumentTypes): copy it into the
+      // app container while the security scope is ours, then hand Dart
+      // an install-config link whose url is the local path; the Dart
+      // side imports local paths as file profiles.
+      guard let copied = copyOpenedFile(url) else { return }
+      var components = URLComponents()
+      components.scheme = "flclash"
+      components.host = "install-config"
+      components.queryItems = [URLQueryItem(name: "url", value: copied.path)]
+      guard let wrapped = components.url else { return }
+      link = wrapped.absoluteString
     } else {
-      pendingLinks.append(url.absoluteString)
+      guard ["clash", "clashmeta", "flclash"]
+        .contains(url.scheme?.lowercased() ?? "")
+      else { return }
+      link = url.absoluteString
+    }
+    // Re-queue / re-delivery dedupe: an identical link already waiting
+    // for Dart, or pushed moments ago, is the same tap arriving twice.
+    if pendingLinks.contains(link) { return }
+    if link == lastLink, Date().timeIntervalSince(lastLinkAt) < 3 { return }
+    lastLink = link
+    lastLinkAt = Date()
+    if linksTaken, let linkChannel {
+      linkChannel.invokeMethod("link", arguments: link)
+    } else {
+      pendingLinks.append(link)
+    }
+  }
+
+  private func copyOpenedFile(_ url: URL) -> URL? {
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    guard let documents = FileManager.default.urls(
+      for: .documentDirectory, in: .userDomainMask).first
+    else { return nil }
+    let dir = documents.appendingPathComponent("opened-configs", isDirectory: true)
+    try? FileManager.default.createDirectory(
+      at: dir, withIntermediateDirectories: true)
+    let name = url.lastPathComponent.isEmpty ? "config.yaml" : url.lastPathComponent
+    let dest = dir.appendingPathComponent(name)
+    do {
+      if FileManager.default.fileExists(atPath: dest.path) {
+        try FileManager.default.removeItem(at: dest)
+      }
+      try FileManager.default.copyItem(at: url, to: dest)
+      return dest
+    } catch {
+      return nil
     }
   }
 
@@ -445,5 +658,69 @@ import UIKit
     } catch {
       return ["ok": false, "error": error.localizedDescription]
     }
+  }
+}
+
+// MARK: - App Intents (Shortcuts / Siri / Spotlight, iOS 16+; target 17)
+//
+// Same actions as the home-screen quick actions, through the same
+// serialized tunnel path and saved providerConfiguration. They run in
+// the app process without opening the UI (openAppWhenRun = false), so
+// start reuses the last config Dart applied, exactly like the quick
+// action; with no saved config there is nothing to start.
+
+struct StartTunnelIntent: AppIntent {
+  static var title: LocalizedStringResource = "开启 FlClash"
+  static var description = IntentDescription("使用上次保存的配置开启 FlClash 隧道")
+  static var openAppWhenRun = false
+
+  func perform() async throws -> some IntentResult {
+    await AppDelegate.shared?.performShortcut(
+      type: AppDelegate.shortcutStartType)
+    return .result()
+  }
+}
+
+struct StopTunnelIntent: AppIntent {
+  static var title: LocalizedStringResource = "关闭 FlClash"
+  static var description = IntentDescription("关闭 FlClash 隧道")
+  static var openAppWhenRun = false
+
+  func perform() async throws -> some IntentResult {
+    await AppDelegate.shared?.performShortcut(
+      type: AppDelegate.shortcutStopType)
+    return .result()
+  }
+}
+
+struct ToggleTunnelIntent: AppIntent {
+  static var title: LocalizedStringResource = "开启/关闭 FlClash"
+  static var description = IntentDescription("切换 FlClash 隧道开关状态")
+  static var openAppWhenRun = false
+
+  func perform() async throws -> some IntentResult {
+    await AppDelegate.shared?.performShortcut(
+      type: AppDelegate.shortcutToggleType)
+    return .result()
+  }
+}
+
+struct FlClashShortcuts: AppShortcutsProvider {
+  static var appShortcuts: [AppShortcut] {
+    AppShortcut(
+      intent: ToggleTunnelIntent(),
+      phrases: ["开启或关闭 \(.applicationName)", "切换 \(.applicationName)"],
+      shortTitle: "开启/关闭",
+      systemImageName: "power")
+    AppShortcut(
+      intent: StartTunnelIntent(),
+      phrases: ["开启 \(.applicationName)", "打开 \(.applicationName) 代理"],
+      shortTitle: "开启",
+      systemImageName: "play.fill")
+    AppShortcut(
+      intent: StopTunnelIntent(),
+      phrases: ["关闭 \(.applicationName)", "停止 \(.applicationName) 代理"],
+      shortTitle: "关闭",
+      systemImageName: "stop.fill")
   }
 }

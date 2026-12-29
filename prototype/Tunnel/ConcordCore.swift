@@ -204,7 +204,20 @@ final class ConcordCore: @unchecked Sendable {
     /// 在途请求上限：核心会话上限 200，宿主侧收紧到 64 保护扩展内存。
     private let maxPending = 64
     /// 最近日志（核心 log.watch 事件 + 宿主自己记的行），环形保留。
-    private var logLines: [String] = []
+    /// 结构化存储（level/time/text/source）：logs 命令回 entries 给
+    /// 主 App 按级过滤/去重，字符串行由 entries 派生保持旧口径，
+    /// 不再把级别埋进文本里让主 App 猜。
+    private struct LogEntry {
+        /// 进程内单调递增序号（从 1 起，环淘汰不复用）：主 App 以
+        /// sinceSeq 增量拉取/去重，seq 跳号即中间条目已被环淘汰。
+        var seq: UInt64
+        var level: String
+        var timeMs: Int64
+        var text: String
+        var source: String // core / host
+    }
+    private var logEntries: [LogEntry] = []
+    private var nextLogSeq: UInt64 = 0
     private let logCapacity = 500
     /// 单行日志上限（字符），防一条超长核心日志吃掉环形缓冲。
     private let logLineCapacity = 1024
@@ -557,31 +570,122 @@ final class ConcordCore: @unchecked Sendable {
     /// 旧版每行新建 ISO8601DateFormatter，info 日志洪流下是纯浪费。
     private let logStampFormatter = ISO8601DateFormatter()
 
-    func appendLog(_ line: String) {
+    func appendLog(
+        _ line: String,
+        level: String = "info",
+        source: String = "host",
+        timeMs: Int64? = nil
+    ) {
         let trimmed = line.count > logLineCapacity
             ? String(line.prefix(logLineCapacity)) + "…（截断）"
             : line
         lock.lock()
-        let stamp = logStampFormatter.string(from: Date())
-        logLines.append("\(stamp) \(trimmed)")
-        if logLines.count > logCapacity {
-            logLines.removeFirst(logLines.count - logCapacity)
+        nextLogSeq += 1
+        logEntries.append(LogEntry(
+            seq: nextLogSeq,
+            level: Self.normalizeLogLevel(level),
+            timeMs: timeMs ?? Int64(Date().timeIntervalSince1970 * 1000),
+            text: trimmed,
+            source: source
+        ))
+        if logEntries.count > logCapacity {
+            logEntries.removeFirst(logEntries.count - logCapacity)
         }
         lock.unlock()
         logger.info("\(trimmed, privacy: .public)")
     }
 
-    func recentLogs(limit: Int = 200) -> [String] {
+    /// 级别归一：warn→warning、err/fatal→error、trace→debug，
+    /// 未知级别原样小写保留（不冒充 info，主 App 过滤时保留未知级）。
+    static func normalizeLogLevel(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "", "info", "information": return "info"
+        case "warn", "warning": return "warning"
+        case "err", "error", "fatal", "panic", "critical": return "error"
+        case "trace", "debug": return "debug"
+        case "silent", "off", "none": return "silent"
+        case let other: return other
+        }
+    }
+
+    /// 级别严重度：debug 0 / info 1 / warning 2 / error 3 / silent 4，
+    /// 未知级别 nil（过滤时保留，免得把没见过的错误级滤掉）。
+    static func logSeverity(_ level: String) -> Int? {
+        switch normalizeLogLevel(level) {
+        case "debug": return 0
+        case "info": return 1
+        case "warning": return 2
+        case "error": return 3
+        case "silent": return 4
+        default: return nil
+        }
+    }
+
+    /// 最近日志：字符串行（旧口径 "ISO [level] text"，宿主行无级别
+    /// 前缀）与结构化 entries 同序同长，minSeverity 非 nil 时按级
+    /// 过滤（未知级保留，silent 阈值全滤）。sinceSeq 非 nil 时只回
+    /// seq 大于它的条目（增量拉取）；gap=true 表示 sinceSeq 与环内
+    /// 最旧条目之间已有条目被淘汰，调用方须全量重拉。latestSeq 为
+    /// 当前最大 seq（无日志为 0），下次以它作 sinceSeq。
+    func recentLogs(
+        limit: Int = 200, minSeverity: Int? = nil, sinceSeq: UInt64? = nil
+    ) -> (lines: [String], entries: [[String: Any]],
+          latestSeq: UInt64, gap: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        return Array(logLines.suffix(min(max(0, limit), logCapacity)))
+        let latestSeq = nextLogSeq
+        var gap = false
+        var selected = logEntries
+        if let sinceSeq {
+            if let oldest = logEntries.first, oldest.seq > sinceSeq + 1 {
+                gap = true
+            }
+            selected = selected.filter { $0.seq > sinceSeq }
+        }
+        if let minSeverity {
+            selected = selected.filter { entry in
+                if minSeverity >= 4 { return false }
+                guard let severity = Self.logSeverity(entry.level) else {
+                    return true
+                }
+                return severity >= minSeverity
+            }
+        }
+        // 增量模式取最早 limit 条（顺序续拉不跳条）；全量取最新 limit 条。
+        let cap = min(max(0, limit), logCapacity)
+        let tail = sinceSeq == nil
+            ? Array(selected.suffix(cap)) : Array(selected.prefix(cap))
+        let lines = tail.map { entry -> String in
+            let stamp = logStampFormatter.string(
+                from: Date(timeIntervalSince1970: Double(entry.timeMs) / 1000))
+            return entry.source == "core"
+                ? "\(stamp) [\(entry.level)] \(entry.text)"
+                : "\(stamp) \(entry.text)"
+        }
+        let entries: [[String: Any]] = tail.map { entry in
+            [
+                "seq": NSNumber(value: entry.seq),
+                "level": entry.level,
+                "time": NSNumber(value: entry.timeMs),
+                "text": entry.text,
+                "source": entry.source,
+            ]
+        }
+        return (lines, entries, latestSeq, gap)
+    }
+
+    /// 当前最大日志 seq（status/logs 增量游标）。
+    var latestLogSeq: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return nextLogSeq
     }
 
     /// 内存压力时主动瘦身日志缓冲，只留最近 keep 行。
     func trimLogs(keep: Int) {
         lock.lock()
-        if logLines.count > keep {
-            logLines.removeFirst(logLines.count - max(0, keep))
+        if logEntries.count > keep {
+            logEntries.removeFirst(logEntries.count - max(0, keep))
         }
         lock.unlock()
     }

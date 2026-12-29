@@ -7,7 +7,6 @@ import 'package:fl_clash/common/yaml.dart' as yaml_codec;
 import 'package:fl_clash/enum/enum.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:yaml/yaml.dart';
 
 import 'api/core_api.dart';
 import 'api/dto.dart';
@@ -93,6 +92,34 @@ class _IosCoreApi implements CoreApi {
   String _mode = 'rule';
   bool _running = false;
   int _seq = 0;
+  String _home = '';
+
+  // Last composed config and everything derived from it locally:
+  // offline proxy list, proxy definitions, provider listing and the
+  // rule table all read this cache instead of the tunnel, so they
+  // keep working (and stay truthful) while the tunnel is off.
+  Map<String, Object?>? _configCache;
+  List<JsonMap> _providerDefs = const [];
+  Recipe? _recipeCache;
+  CoreOptionsArg? _optionsCache;
+  final Map<String, String> _providerOverrides = {};
+  final Map<String, int> _providerUpdatedAt = {};
+  bool _cacheRestored = false;
+
+  final Map<String, DelayResult> _delayCache = {};
+  final StreamController<List<CoreEventDto>> _events =
+      StreamController<List<CoreEventDto>>.broadcast();
+
+  void _emitEvent(CoreEventDto event) {
+    if (!_events.isClosed) _events.add([event]);
+  }
+
+  void _seedDelay(DelayResult result) {
+    final key = '${result.url}\u0000${result.name}';
+    if (_delayCache[key]?.value == result.value) return;
+    _delayCache[key] = result;
+    _emitEvent(DelayEvent(result));
+  }
 
   Future<void> _chain = Future<void>.value();
 
@@ -104,7 +131,10 @@ class _IosCoreApi implements CoreApi {
     return result;
   }
 
-  Map<String, Object?> _settingsCache = {'logLevel': 'warning', 'sniffing': false, 'ipv6': true};
+  // No 'sniffing' default: the composed profile's sniffer section is
+  // the truth, and applyConfig derives the tunnel setting from it.
+  // A hard-coded false here used to override every profile.
+  Map<String, Object?> _settingsCache = {'logLevel': 'warning', 'ipv6': true};
 
   // Usage differential accounting. Extension totals are per tunnel run;
   // a take snapshots the delta since the last acked totals into a batch
@@ -147,10 +177,11 @@ class _IosCoreApi implements CoreApi {
   Future<Map<String, Object?>> _cmd(
     String cmd, [
     Map<String, Object?> args = const {},
+    Duration timeout = const Duration(seconds: 15),
   ]) async {
     final raw = await _channel
         .invokeMapMethod<String, Object?>('command', {'cmd': cmd, ...args})
-        .timeout(const Duration(seconds: 15));
+        .timeout(timeout);
     final map = raw ?? const <String, Object?>{};
     if (map['ok'] != true) {
       throw CoreMethodException(
@@ -175,7 +206,10 @@ class _IosCoreApi implements CoreApi {
   int _int(Object? v) => v is num ? v.toInt() : 0;
 
   @override
-  Future<void> init({required String home, int? sdkInt}) async {}
+  Future<void> init({required String home, int? sdkInt}) async {
+    _home = home;
+    await _restoreCache();
+  }
 
   @override
   Future<void> releaseMemory() async {}
@@ -342,19 +376,40 @@ class _IosCoreApi implements CoreApi {
     final prevMode = _mode;
     final prevSelection = _selection;
     final prevSettingsCache = _settingsCache;
+    final prevConfigCache = _configCache;
+    final prevProviderDefs = _providerDefs;
+    final prevRecipeCache = _recipeCache;
+    final prevOptionsCache = _optionsCache;
     try {
       switch (profile) {
         case ComposeProfile(:final recipe):
-          final composed = await _compose(recipe);
+          final composed = await _compose(
+            recipe,
+            overrides: _providerOverrides,
+          );
           _yaml = composed.yaml;
           _name = composed.name;
           if (composed.mode != null) _mode = composed.mode!;
+          _configCache = composed.config;
+          _providerDefs = composed.providers;
+          _recipeCache = recipe;
+          _applySnifferSetting(composed.config);
         case FallbackProfile():
           _yaml =
               'mode: $_mode\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n';
           _name = 'FlClash';
+          _configCache = {
+            'mode': _mode,
+            'proxies': <Object?>[],
+            'proxy-groups': <Object?>[],
+            'rules': ['MATCH,DIRECT'],
+          };
+          _providerDefs = const [];
+          _recipeCache = null;
+          _settingsCache = {..._settingsCache}..remove('sniffing');
       }
       _selection = Map.of(selection);
+      _optionsCache = options;
       if (options.testUrl.isNotEmpty) {
         _settingsCache = {..._settingsCache, 'testUrl': options.testUrl};
       }
@@ -370,9 +425,26 @@ class _IosCoreApi implements CoreApi {
       _mode = prevMode;
       _selection = prevSelection;
       _settingsCache = prevSettingsCache;
+      _configCache = prevConfigCache;
+      _providerDefs = prevProviderDefs;
+      _recipeCache = prevRecipeCache;
+      _optionsCache = prevOptionsCache;
       rethrow;
     }
-    return const ConfigApplyResult();
+    await _persistCache();
+    return ConfigApplyResult(digest: _digestOf(_yaml));
+  }
+
+  /// The profile's sniffer section (subscription plus the app's
+  /// override patch, already composed) decides the tunnel setting.
+  /// No section means no key, so the tunnel leaves its default.
+  void _applySnifferSetting(Map<String, Object?> config) {
+    final sniffer = config['sniffer'];
+    if (sniffer is Map && sniffer['enable'] is bool) {
+      _settingsCache = {..._settingsCache, 'sniffing': sniffer['enable']};
+    } else {
+      _settingsCache = {..._settingsCache}..remove('sniffing');
+    }
   }
 
   /// Composes the profile locally the way the Core would: recipe.patch
@@ -381,9 +453,19 @@ class _IosCoreApi implements CoreApi {
   /// script cannot run here, so it refuses instead of silently dropping
   /// the transform the user configured. HTTP providers stay in the
   /// config; the tunnel core fetches those itself.
-  Future<({String yaml, String name, String? mode})> _compose(
-    Recipe recipe,
-  ) async {
+  Future<
+    ({
+      String yaml,
+      String name,
+      String? mode,
+      Map<String, Object?> config,
+      List<JsonMap> providers,
+    })
+  >
+  _compose(
+    Recipe recipe, {
+    Map<String, String> overrides = const {},
+  }) async {
     final file = File(recipe.source);
     if (!await file.exists()) {
       throw const CoreMethodException(
@@ -424,8 +506,12 @@ class _IosCoreApi implements CoreApi {
     for (final entry in recipe.patch) {
       _applyPatchEntry(config, entry);
     }
-    await _inlineFileProviders(config, recipe);
+    // Snapshot providers before inlining removes the file ones: the
+    // provider list must still name them after apply.
+    final providers = _providerSnapshot(config, recipe);
+    await _inlineFileProviders(config, recipe, overrides: overrides);
     _resolveOutboundRefs(config);
+    _validateComposed(config);
     final mode = config['mode'];
     return (
       yaml: yaml_codec.yaml.encode(config),
@@ -433,7 +519,73 @@ class _IosCoreApi implements CoreApi {
       mode: mode is String && const {'rule', 'global', 'direct'}.contains(mode)
           ? mode
           : null,
+      config: config,
+      providers: providers,
     );
+  }
+
+  List<JsonMap> _providerSnapshot(
+    Map<String, Object?> config,
+    Recipe recipe,
+  ) {
+    final out = <JsonMap>[];
+    void collect(String section, String kind) {
+      final providers = config[section];
+      if (providers is! Map) return;
+      for (final entry in providers.entries) {
+        final definition = entry.value;
+        if (definition is! Map) continue;
+        final name = '${entry.key}';
+        final type = '${definition['type'] ?? ''}'.toLowerCase();
+        final vehicle = switch (type) {
+          'http' => 'HTTP',
+          'file' => 'File',
+          'inline' => 'Inline',
+          _ when definition['url'] != null => 'HTTP',
+          _ when definition['payload'] != null => 'Inline',
+          _ => 'File',
+        };
+        out.add({
+          'name': name,
+          'kind': kind,
+          'vehicleType': vehicle,
+          'url': '${definition['url'] ?? ''}',
+          'path': vehicle == 'Inline'
+              ? ''
+              : _providerPath(name, definition, recipe, kind, vehicle),
+          'behavior': '${definition['behavior'] ?? ''}',
+          'format': '${definition['format'] ?? ''}',
+          'definition': _deepCopy(definition),
+        });
+      }
+    }
+
+    collect('proxy-providers', 'proxy');
+    collect('rule-providers', 'rule');
+    return out;
+  }
+
+  String _providerPath(
+    String name,
+    Map<dynamic, dynamic> definition,
+    Recipe recipe,
+    String kind,
+    String vehicle,
+  ) {
+    if (vehicle == 'HTTP') return _providerCachePath(name, kind);
+    final path = definition['path'];
+    if (path is String && path.startsWith('/')) return path;
+    final dir = recipe.providers;
+    if (dir != null && path is String) return '$dir/$path';
+    if (dir != null) return '$dir/$kind/$name.yaml';
+    return path is String ? path : '';
+  }
+
+  String _providerCachePath(String name, String kind) {
+    if (_home.isEmpty) return '';
+    final safe = name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final dir = kind == 'rule' ? 'rules' : 'proxies';
+    return '$_home/providers/$dir/$safe.yaml';
   }
 
   @override
@@ -572,40 +724,36 @@ class _IosCoreApi implements CoreApi {
     Recipe recipe, {
     bool document = false,
   }) async {
-    // Local YAML preview: enough for counts and group/node names offline.
-    try {
-      final text = await File(recipe.source).readAsString();
-      final doc = loadYaml(text);
-      if (doc is! YamlMap) {
-        if (document) return ProfilePreview(document: text);
-        throw const CoreMethodException(code: 'rejected', message: '订阅不是有效的 YAML 配置');
-      }
-      List<OutboundRef> refs(String key) {
-        final list = doc[key];
-        if (list is! YamlList) return const [];
-        return [
-          for (final item in list)
-            if (item is YamlMap && item['name'] != null)
-              OutboundRef(
-                name: '${item['name']}',
-                type: '${item['type'] ?? ''}',
-              ),
-        ];
-      }
-
-      final rules = doc['rules'];
-      return ProfilePreview(
-        proxies: refs('proxies'),
-        proxyGroups: refs('proxy-groups'),
-        rules: rules is YamlList ? rules.length : 0,
-        document: document ? text : null,
-      );
-    } on CoreMethodException {
-      rethrow;
-    } catch (_) {
-      if (document) return const ProfilePreview();
-      throw const CoreMethodException(code: 'rejected', message: '订阅解析失败，未导入');
+    // A real compose, same as apply: patch, file-provider inlining,
+    // outbound resolution and validation. A profile the tunnel would
+    // refuse is refused here, not previewed as healthy.
+    final composed = await _compose(recipe, overrides: _providerOverrides);
+    final config = composed.config;
+    List<OutboundRef> refs(String key) {
+      final list = config[key];
+      if (list is! List) return const [];
+      return [
+        for (final item in list)
+          if (item is Map && item['name'] != null)
+            OutboundRef(name: '${item['name']}', type: '${item['type'] ?? ''}'),
+      ];
     }
+
+    final rules = config['rules'];
+    final ruleTexts = rules is List
+        ? [for (final rule in rules) if (rule is String) rule]
+        : const <String>[];
+    return ProfilePreview(
+      proxies: refs('proxies'),
+      proxyGroups: refs('proxy-groups'),
+      rules: ruleTexts.length,
+      matchRules: [
+        for (final rule in ruleTexts)
+          if (_ruleTypeOf(rule) == 'MATCH') rule,
+      ],
+      digest: _digestOf(composed.yaml),
+      document: document ? composed.yaml : null,
+    );
   }
 
   @override
@@ -628,6 +776,16 @@ class _IosCoreApi implements CoreApi {
               all.add(name);
               if (seenNodes.add(name)) {
                 nodes.add(NodeInfo(name: name, type: '${m['type'] ?? ''}'));
+              }
+              final delay = _memberDelay(m);
+              if (delay != null) {
+                _seedDelay(
+                  DelayResult(
+                    name: name,
+                    url: '${g['testUrl'] ?? _settingsCache['testUrl'] ?? ''}',
+                    value: delay,
+                  ),
+                );
               }
             } else if (m is String) {
               all.add(m);
@@ -655,18 +813,157 @@ class _IosCoreApi implements CoreApi {
     );
   }
 
+  int? _memberDelay(Map<dynamic, dynamic> member) {
+    final direct = member['delay'];
+    if (direct is num) return direct.toInt();
+    final history = member['history'];
+    if (history is List && history.isNotEmpty) {
+      final last = history.last;
+      if (last is Map && last['delay'] is num) {
+        return (last['delay'] as num).toInt();
+      }
+      if (last is num) return last.toInt();
+    }
+    return null;
+  }
+
+  /// The proxy page while the tunnel is off: groups and nodes from
+  /// the last composed config, selections from the app's own table.
+  Future<ProxyGroupsDto> _offlineGroups() async {
+    await _restoreCache();
+    final config = _configCache;
+    if (config == null) return const ProxyGroupsDto();
+    final nodes = <NodeInfo>[];
+    final nodeNames = <String>[];
+    final proxies = config['proxies'];
+    if (proxies is List) {
+      for (final item in proxies) {
+        if (item is Map && item['name'] != null) {
+          final name = '${item['name']}';
+          nodeNames.add(name);
+          nodes.add(NodeInfo(name: name, type: '${item['type'] ?? ''}'));
+        }
+      }
+    }
+    // Nodes behind HTTP providers are known once their content has
+    // been downloaded or side-loaded into the local cache.
+    final providerNodes = <String, List<String>>{};
+    for (final def in _providerDefs) {
+      if (def['kind'] != 'proxy') continue;
+      final names = await _cachedProviderProxyNames(def);
+      providerNodes['${def['name']}'] = names;
+      for (final name in names) {
+        if (!nodeNames.contains(name)) {
+          nodeNames.add(name);
+          nodes.add(NodeInfo(name: name, type: '', provider: '${def['name']}'));
+        }
+      }
+    }
+    final groups = <GroupInfo>[];
+    final rawGroups = config['proxy-groups'];
+    if (rawGroups is List) {
+      for (final raw in rawGroups) {
+        if (raw is! Map || raw['name'] == null) continue;
+        final name = '${raw['name']}';
+        final members = <String>[
+          if (raw['proxies'] is List)
+            for (final member in raw['proxies'] as List) '$member',
+        ];
+        final use = raw['use'];
+        if (use is List) {
+          for (final item in use) {
+            members.addAll(providerNodes['$item'] ?? const []);
+          }
+        }
+        if (raw['include-all'] == true ||
+            raw['include-all-proxies'] == true) {
+          members.addAll(nodeNames);
+        }
+        if (raw['include-all-providers'] == true) {
+          members.addAll(providerNodes.values.expand((names) => names));
+        }
+        var pool = members.toSet().toList();
+        final filter = raw['filter'];
+        final exclude = raw['exclude-filter'];
+        if (filter is String && filter.isNotEmpty) {
+          final candidates = pool.isEmpty ? nodeNames : pool;
+          pool = [
+            for (final member in candidates)
+              if (_filterMatches(filter, member)) member,
+          ];
+        }
+        if (exclude is String && exclude.isNotEmpty) {
+          pool = [
+            for (final member in pool)
+              if (!_filterMatches(exclude, member)) member,
+          ];
+        }
+        final selected = _selection[name];
+        groups.add(
+          GroupInfo(
+            name: name,
+            type: '${raw['type'] ?? 'select'}',
+            now: selected != null && pool.contains(selected)
+                ? selected
+                : (pool.isEmpty ? '' : pool.first),
+            all: pool,
+            testUrl: '${raw['url'] ?? _settingsCache['testUrl'] ?? ''}',
+            hidden: raw['hidden'] == true,
+            icon: '${raw['icon'] ?? ''}',
+            emptyFallback: '${raw['empty-fallback'] ?? 'DIRECT'}',
+          ),
+        );
+      }
+    }
+    if (!groups.any((group) => group.name == 'GLOBAL')) {
+      final all = [...nodeNames, for (final group in groups) group.name];
+      final selected = _selection['GLOBAL'];
+      groups.add(
+        GroupInfo(
+          name: 'GLOBAL',
+          type: 'select',
+          now: selected != null && all.contains(selected)
+              ? selected
+              : (all.isEmpty ? 'DIRECT' : all.first),
+          all: all.isEmpty ? const ['DIRECT'] : all,
+          testUrl: '${_settingsCache['testUrl'] ?? ''}',
+          hidden: false,
+          icon: '',
+          emptyFallback: 'DIRECT',
+        ),
+      );
+    }
+    return ProxyGroupsDto(
+      order: [for (final group in groups) group.name],
+      groups: groups,
+      nodes: nodes,
+    );
+  }
+
+  String _groupsSignature(ProxyGroupsDto dto) => [
+    for (final group in dto.groups)
+      '${group.name}\u0000${group.type}\u0000${group.now}\u0000'
+          '${group.all?.join(',')}',
+    for (final node in dto.nodes) 'node:${node.name}',
+  ].join('\n');
+
   @override
   Stream<ProxyUpdate> watchProxies() async* {
-    var first = true;
+    String? lastSignature;
     while (true) {
       final map = await _cmdOrNull('proxies');
-      if (map != null) {
-        final dto = _groupsFrom(map);
+      var dto = map == null ? null : _groupsFrom(map);
+      if (dto == null || dto.groups.isEmpty) {
+        // Tunnel off (or answering with its empty fallback): the
+        // composed config is the honest listing.
+        final offline = await _offlineGroups();
+        if (offline.groups.isNotEmpty) dto = offline;
+      }
+      dto ??= const ProxyGroupsDto();
+      final signature = _groupsSignature(dto);
+      if (signature != lastSignature) {
+        lastSignature = signature;
         yield _IosProxiesReset(dto);
-        first = false;
-      } else if (first) {
-        yield const _IosProxiesReset(ProxyGroupsDto());
-        first = false;
       }
       await Future<void>.delayed(const Duration(seconds: 3));
     }
@@ -676,6 +973,34 @@ class _IosCoreApi implements CoreApi {
   Future<SelectResult> selectProxy(String group, String proxy) =>
       _serialized(() async {
         await engineStatus();
+        if (!_running && proxy.isNotEmpty) {
+          // Offline selection is stored for the next start; refuse a
+          // group/member the composed config does not define when
+          // membership is fully known locally. Groups fed by HTTP
+          // providers cannot be checked here and pass through.
+          final offline = await _offlineGroups();
+          GroupInfo? known;
+          for (final item in offline.groups) {
+            if (item.name == group) known = item;
+          }
+          final hasRemoteProviders = _providerDefs.any(
+            (def) => def['kind'] == 'proxy' && def['vehicleType'] == 'HTTP',
+          );
+          if (known == null && offline.groups.isNotEmpty) {
+            throw CoreMethodException(
+              code: 'rejected',
+              message: '代理组「$group」不存在，未切换',
+            );
+          }
+          if (known != null &&
+              !hasRemoteProviders &&
+              !(known.all?.contains(proxy) ?? false)) {
+            throw CoreMethodException(
+              code: 'rejected',
+              message: '代理组「$group」没有节点「$proxy」，未切换',
+            );
+          }
+        }
         if (_running) {
           await _cmd('select', {'group': group, 'name': proxy});
         }
@@ -688,7 +1013,24 @@ class _IosCoreApi implements CoreApi {
       });
 
   @override
-  Future<JsonMap?> proxyDefinition(String name) async => null;
+  Future<JsonMap?> proxyDefinition(String name) async {
+    await _restoreCache();
+    final proxies = _configCache?['proxies'];
+    if (proxies is List) {
+      for (final item in proxies) {
+        if (item is Map && '${item['name']}' == name) {
+          return _deepCopy(item) as JsonMap;
+        }
+      }
+    }
+    for (final def in _providerDefs) {
+      if (def['kind'] != 'proxy') continue;
+      for (final proxy in await _cachedProviderProxies(def)) {
+        if ('${proxy['name']}' == name) return proxy;
+      }
+    }
+    return null;
+  }
 
   @override
   Future<DelayResult> testDelay(
@@ -705,19 +1047,40 @@ class _IosCoreApi implements CoreApi {
       if (url != null) 'url': url,
       if (timeout != null) 'timeout': timeout,
     });
-    return DelayResult(
+    final result = DelayResult(
       name: proxy,
       url: '${map['url'] ?? url ?? ''}',
       value: map['value'] is num ? _int(map['value']) : -2,
     );
+    _seedDelay(result);
+    return result;
   }
 
   @override
-  Future<Map<int, String>> validateProxies(List<JsonMap> proxies) async =>
-      const {};
+  Future<Map<int, String>> validateProxies(List<JsonMap> proxies) async {
+    final issues = <int, String>{};
+    final seen = <String>{};
+    for (var i = 0; i < proxies.length; i++) {
+      final issue = _proxyIssue(proxies[i]);
+      if (issue != null) {
+        issues[i] = issue;
+        continue;
+      }
+      final name = '${proxies[i]['name']}';
+      if (!seen.add(name)) issues[i] = '节点名称「$name」重复';
+    }
+    return issues;
+  }
+
   @override
-  Future<Map<int, String>> validateFilters(List<String> filters) async =>
-      const {};
+  Future<Map<int, String>> validateFilters(List<String> filters) async {
+    final issues = <int, String>{};
+    for (var i = 0; i < filters.length; i++) {
+      final issue = _filterIssue(filters[i]);
+      if (issue != null) issues[i] = issue;
+    }
+    return issues;
+  }
   @override
   Future<List<JsonMap>> convertSubscription(String profilePath) async {
     final file = File(profilePath);
@@ -763,26 +1126,340 @@ class _IosCoreApi implements CoreApi {
   Future<List<List<JsonMap>>> decodeLinks(List<String> lines) async => [
     for (final line in lines) _decodeLinkLine(line),
   ];
+  JsonMap? _providerDef(String name) {
+    for (final def in _providerDefs) {
+      if ('${def['name']}' == name) return def;
+    }
+    return null;
+  }
+
+  Future<ProviderInfo> _providerInfo(JsonMap def) async {
+    final name = '${def['name']}';
+    final path = '${def['path'] ?? ''}';
+    int? updatedAt = _providerUpdatedAt[name];
+    if (updatedAt == null && path.isNotEmpty) {
+      try {
+        final stat = await File(path).stat();
+        if (stat.type != FileSystemEntityType.notFound) {
+          updatedAt = stat.modified.millisecondsSinceEpoch;
+        }
+      } catch (_) {}
+    }
+    return ProviderInfo(
+      name: name,
+      type: def['kind'] == 'rule'
+          ? ProviderKindDto.rule
+          : ProviderKindDto.proxy,
+      vehicleType: '${def['vehicleType'] ?? 'File'}',
+      count: await _providerCount(def),
+      path: path,
+      updatedAt: updatedAt,
+    );
+  }
+
   @override
-  Future<List<ProviderInfo>> providers() async => const [];
+  Future<List<ProviderInfo>> providers() async {
+    await _restoreCache();
+    return [for (final def in _providerDefs) await _providerInfo(def)];
+  }
+
   @override
-  Future<ProviderInfo?> provider(String name) async => null;
+  Future<ProviderInfo?> provider(String name) async {
+    await _restoreCache();
+    final def = _providerDef(name);
+    return def == null ? null : _providerInfo(def);
+  }
+
+  /// Re-applies the cached recipe so a provider change reaches the
+  /// tunnel (restart with the recomposed config) instead of only
+  /// landing in a cache file the extension never reads.
+  Future<void> _reapplyCached() async {
+    final recipe = _recipeCache;
+    if (recipe == null) {
+      if (_running) {
+        // No recipe in memory (restored cache): restarting the
+        // tunnel at least makes HTTP providers refetch.
+        await _stopEngine();
+        await _startEngine();
+      }
+      return;
+    }
+    await _applyConfig(
+      profile: ComposeProfile(recipe),
+      selection: _selection,
+      options: _optionsCache ?? const CoreOptionsArg(testUrl: ''),
+    );
+  }
+
   @override
-  Future<void> updateProvider(String name) async {}
+  Future<void> updateProvider(String name) => _serialized(() async {
+    await _restoreCache();
+    final def = _providerDef(name);
+    if (def == null) {
+      throw CoreMethodException(
+        code: 'rejected',
+        message: 'provider「$name」不存在，未更新',
+      );
+    }
+    final definition = def['definition'];
+    final vehicle = '${def['vehicleType']}';
+    if (vehicle == 'HTTP') {
+      final url = '${def['url'] ?? ''}';
+      if (url.isEmpty) {
+        throw CoreMethodException(
+          code: 'rejected',
+          message: 'provider「$name」没有下载地址，未更新',
+        );
+      }
+      final headers = <String, String>{};
+      if (definition is Map && definition['header'] is Map) {
+        for (final entry in (definition['header'] as Map).entries) {
+          final value = entry.value;
+          headers['${entry.key}'] = value is List
+              ? value.join(', ')
+              : '$value';
+        }
+      }
+      final bytes = await _downloadBytes(url, headers: headers);
+      final text = _decodeProviderBytes(name, bytes);
+      _validateProviderContent(def, text);
+      final path = '${def['path'] ?? ''}';
+      if (path.isNotEmpty) {
+        final file = File(path);
+        await file.parent.create(recursive: true);
+        await file.writeAsBytes(bytes, flush: true);
+      }
+    } else if (vehicle == 'File') {
+      final path = '${def['path'] ?? ''}';
+      final file = File(path);
+      if (path.isEmpty || !await file.exists()) {
+        throw CoreMethodException(
+          code: 'rejected',
+          message: 'provider「$name」的文件不存在，未更新',
+        );
+      }
+      _validateProviderContent(def, await file.readAsString());
+    } else {
+      _validateProviderContent(def, _inlineProviderText(def));
+    }
+    _providerOverrides.remove(name);
+    _providerUpdatedAt[name] = DateTime.now().millisecondsSinceEpoch;
+    await _reapplyCached();
+    await _persistCache();
+  });
+
   @override
-  Future<void> sideLoadProvider(String name, String data) async {}
+  Future<void> sideLoadProvider(String name, String data) =>
+      _serialized(() async {
+        await _restoreCache();
+        final def = _providerDef(name);
+        if (def == null) {
+          throw CoreMethodException(
+            code: 'rejected',
+            message: 'provider「$name」不存在，未导入',
+          );
+        }
+        _validateProviderContent(def, data);
+        final previous = _providerOverrides[name];
+        _providerOverrides[name] = data;
+        _providerUpdatedAt[name] = DateTime.now().millisecondsSinceEpoch;
+        try {
+          final path = '${def['path'] ?? ''}';
+          if (path.isNotEmpty) {
+            final file = File(path);
+            await file.parent.create(recursive: true);
+            await file.writeAsString(data, flush: true);
+          }
+          if (_recipeCache == null && _running) {
+            throw const CoreMethodException(
+              code: 'unsupported',
+              message: '内容已保存，重新应用配置后生效（当前无法热更新隧道）',
+            );
+          }
+          await _reapplyCached();
+        } catch (_) {
+          if (previous == null) {
+            _providerOverrides.remove(name);
+          } else {
+            _providerOverrides[name] = previous;
+          }
+          rethrow;
+        }
+        await _persistCache();
+      });
+
   @override
   Future<TextOutput> dumpRuleSet(
     String profilePath, {
     String? outputFile,
-  }) async => const TextOutput(text: '');
+  }) async {
+    final file = File(profilePath);
+    if (!await file.exists()) {
+      throw const CoreMethodException(
+        code: 'rejected',
+        message: '规则集文件不存在',
+      );
+    }
+    final bytes = await file.readAsBytes();
+    if (_isMrsBytes(bytes)) {
+      throw const CoreMethodException(
+        code: 'unsupported',
+        message: 'iOS 暂不支持查看 MRS 规则集',
+      );
+    }
+    final String text;
+    try {
+      text = utf8.decode(bytes);
+    } catch (_) {
+      throw const CoreMethodException(
+        code: 'rejected',
+        message: '规则集不是文本内容，无法查看',
+      );
+    }
+    final payload = _rulePayloadLines(text);
+    final out = payload == null ? text : payload.join('\n');
+    if (outputFile != null) {
+      final target = File(outputFile);
+      await target.parent.create(recursive: true);
+      await target.writeAsString(out, flush: true);
+      return TextOutput(file: outputFile, size: utf8.encode(out).length);
+    }
+    return TextOutput(text: out, size: utf8.encode(out).length);
+  }
+
   @override
-  Future<Object?> ruleList() async => const [];
+  Future<Object?> ruleList() async {
+    await _restoreCache();
+    final rules = _configCache?['rules'];
+    return {
+      'rules': [
+        if (rules is List)
+          for (final rule in rules)
+            if (rule is String) _ruleTableEntry(rule),
+      ],
+    };
+  }
+
   @override
-  Future<RuleSetInfoDto> inspectRuleSet(String name, {String? url}) async =>
-      const RuleSetInfoDto(behavior: 'domain', format: 'yaml');
+  Future<RuleSetInfoDto> inspectRuleSet(String name, {String? url}) async {
+    if (_home.isEmpty) {
+      throw const CoreMethodException(
+        code: 'core_unavailable',
+        message: '核心目录未初始化，无法读取规则集',
+      );
+    }
+    if (name.contains('/') || name.contains('..')) {
+      throw const CoreMethodException(
+        code: 'rejected',
+        message: '规则集名称不合法',
+      );
+    }
+    final path = '$_home/providers/rules/$name';
+    final List<int> bytes;
+    if (url != null && url.isNotEmpty) {
+      bytes = await _downloadBytes(url);
+      final file = File(path);
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(bytes, flush: true);
+    } else {
+      final file = File(path);
+      if (!await file.exists()) {
+        throw const CoreMethodException(
+          code: 'rejected',
+          message: '规则集文件不存在，未导入',
+        );
+      }
+      bytes = await file.readAsBytes();
+    }
+    if (_isMrsBytes(bytes)) {
+      throw const CoreMethodException(
+        code: 'unsupported',
+        message: 'iOS 暂不支持 MRS 规则集，未导入',
+      );
+    }
+    final String text;
+    try {
+      text = utf8.decode(bytes);
+    } catch (_) {
+      throw const CoreMethodException(
+        code: 'rejected',
+        message: '规则集不是文本内容，未导入',
+      );
+    }
+    final payload = _rulePayloadLines(text);
+    final lines = payload ??
+        [
+          for (final line in text.split('\n'))
+            if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
+              line.trim(),
+        ];
+    if (lines.isEmpty) {
+      throw const CoreMethodException(
+        code: 'rejected',
+        message: '规则集内容为空，未导入',
+      );
+    }
+    return RuleSetInfoDto(
+      behavior: _detectRuleBehavior(lines),
+      format: payload == null ? 'text' : 'yaml',
+    );
+  }
+
   @override
-  Future<void> updateGeo(String kind) async {}
+  Future<void> updateGeo(String kind) async {
+    final key = kind.toLowerCase();
+    const defaults = {
+      'mmdb':
+          'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb',
+      'asn':
+          'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb',
+      'geosite':
+          'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat',
+    };
+    if (!defaults.containsKey(key)) {
+      throw CoreMethodException(
+        code: 'rejected',
+        message: '未知的 Geo 资源「$kind」',
+      );
+    }
+    final geoxUrl = _settingsCache['geoxUrl'];
+    final url = geoxUrl is Map && geoxUrl[key] is String
+        ? geoxUrl[key] as String
+        : defaults[key]!;
+    _emitEvent(
+      ResourceUpdateEvent(
+        kind: ResourceKind.geo,
+        name: kind,
+        phase: ResourcePhase.updating,
+      ),
+    );
+    try {
+      // Geo files live in the tunnel extension's sandbox; only the
+      // extension can replace them. If it cannot, say so instead of
+      // downloading into the app container and claiming success.
+      await _cmd('updateGeo', {'kind': key, 'url': url}, const Duration(seconds: 200));
+    } catch (error) {
+      _emitEvent(
+        ResourceUpdateEvent(
+          kind: ResourceKind.geo,
+          name: kind,
+          phase: ResourcePhase.failed,
+          error: '$error',
+        ),
+      );
+      throw CoreMethodException(
+        code: 'unsupported',
+        message: 'iOS 隧道暂不支持手动更新 Geo 资源（$kind），未更新',
+      );
+    }
+    _emitEvent(
+      ResourceUpdateEvent(
+        kind: ResourceKind.geo,
+        name: kind,
+        phase: ResourcePhase.updated,
+      ),
+    );
+  }
 
   @override
   Stream<TrafficSample> watchTraffic({
@@ -790,22 +1467,349 @@ class _IosCoreApi implements CoreApi {
     bool onlyProxy = false,
     bool changesOnly = false,
   }) async* {
+    TrafficSample? last;
+    int? prevProxyUp;
+    int? prevProxyDown;
+    var prevAt = DateTime.now();
     while (true) {
-      var map = onlyProxy
+      final map = onlyProxy
           ? await _cmdOrNull('traffic', {'onlyProxy': true})
           : await _cmdOrNull('traffic');
-      // An extension that rejects the onlyProxy argument must not blank
-      // the traffic UI; fall back to the unfiltered totals.
-      map ??= onlyProxy ? await _cmdOrNull('traffic') : null;
-      yield TrafficSample(
-        up: _int(map?['up']),
-        down: _int(map?['down']),
-        totalUp: _int(map?['totalUp']),
-        totalDown: _int(map?['totalDown']),
-      );
+      final TrafficSample sample;
+      if (map == null) {
+        sample = const TrafficSample(up: 0, down: 0, totalUp: 0, totalDown: 0);
+      } else if (!onlyProxy || map['onlyProxy'] == true) {
+        sample = TrafficSample(
+          up: _int(map['up']),
+          down: _int(map['down']),
+          totalUp: _int(map['totalUp']),
+          totalDown: _int(map['totalDown']),
+        );
+      } else if (map.containsKey('proxyUp') || map.containsKey('proxyDown')) {
+        // Split totals in the reply: proxy-only totals, rate from
+        // the delta between polls.
+        final totalUp = _int(map['proxyUp']);
+        final totalDown = _int(map['proxyDown']);
+        final now = DateTime.now();
+        final seconds = now.difference(prevAt).inMilliseconds / 1000;
+        int rate(int total, int? prev) =>
+            prev == null || seconds <= 0 || total < prev
+            ? 0
+            : ((total - prev) / seconds).round();
+        sample = TrafficSample(
+          up: rate(totalUp, prevProxyUp),
+          down: rate(totalDown, prevProxyDown),
+          totalUp: totalUp,
+          totalDown: totalDown,
+        );
+        prevProxyUp = totalUp;
+        prevProxyDown = totalDown;
+        prevAt = now;
+      } else if (_mode == 'direct') {
+        sample = const TrafficSample(up: 0, down: 0, totalUp: 0, totalDown: 0);
+      } else if (_mode == 'global') {
+        sample = TrafficSample(
+          up: _int(map['up']),
+          down: _int(map['down']),
+          totalUp: _int(map['totalUp']),
+          totalDown: _int(map['totalDown']),
+        );
+      } else {
+        // The extension neither honored onlyProxy nor reported a
+        // direct/proxy split. Showing unfiltered totals under an
+        // "only proxy" label would be a lie; fail the feed instead.
+        throw const CoreMethodException(
+          code: 'unsupported',
+          message: 'iOS 隧道未提供代理流量分流，无法仅统计代理流量',
+        );
+      }
+      if (!changesOnly ||
+          last == null ||
+          sample.up != last.up ||
+          sample.down != last.down ||
+          sample.totalUp != last.totalUp ||
+          sample.totalDown != last.totalDown) {
+        last = sample;
+        yield sample;
+      }
       await Future<void>.delayed(
         Duration(milliseconds: intervalMs ?? 1000),
       );
+    }
+  }
+
+  static const _appliedCacheKey = 'ios.appliedConfig.v1';
+
+  /// The composed config survives an app restart so the proxy page,
+  /// provider list and a tunnel start work before the next apply.
+  Future<void> _persistCache() async {
+    try {
+      final encoded = json.encode({
+        'yaml': _yaml,
+        'name': _name,
+        'mode': _mode,
+        'selection': _selection,
+        'config': _configCache,
+        'providers': _providerDefs,
+        'overrides': _providerOverrides,
+        'providerUpdatedAt': _providerUpdatedAt,
+        'settings': _settingsCache,
+      });
+      if (encoded.length > 3 * 1024 * 1024) return;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_appliedCacheKey, encoded);
+    } catch (_) {}
+  }
+
+  Future<void> _restoreCache() async {
+    if (_cacheRestored) return;
+    _cacheRestored = true;
+    if (_configCache != null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_appliedCacheKey);
+      if (raw == null) return;
+      final map = json.decode(raw);
+      if (map is! Map) return;
+      _yaml = '${map['yaml'] ?? ''}';
+      _name = '${map['name'] ?? 'FlClash'}';
+      _mode = '${map['mode'] ?? 'rule'}';
+      if (map['selection'] is Map) {
+        _selection = {
+          for (final entry in (map['selection'] as Map).entries)
+            '${entry.key}': '${entry.value}',
+        };
+      }
+      if (map['config'] is Map) {
+        _configCache = _deepCopy(map['config']) as Map<String, Object?>;
+      }
+      if (map['providers'] is List) {
+        _providerDefs = [
+          for (final item in map['providers'] as List)
+            if (item is Map) _deepCopy(item) as JsonMap,
+        ];
+        // Container paths can move between installs; HTTP cache
+        // paths are ours to recompute from the current home.
+        if (_home.isNotEmpty) {
+          for (final def in _providerDefs) {
+            if (def['vehicleType'] == 'HTTP') {
+              def['path'] =
+                  _providerCachePath('${def['name']}', '${def['kind']}');
+            }
+          }
+        }
+      }
+      if (map['overrides'] is Map) {
+        for (final entry in (map['overrides'] as Map).entries) {
+          _providerOverrides['${entry.key}'] = '${entry.value}';
+        }
+      }
+      if (map['providerUpdatedAt'] is Map) {
+        for (final entry in (map['providerUpdatedAt'] as Map).entries) {
+          if (entry.value is num) {
+            _providerUpdatedAt['${entry.key}'] =
+                (entry.value as num).toInt();
+          }
+        }
+      }
+      if (map['settings'] is Map) {
+        _settingsCache = {
+          ..._settingsCache,
+          ...(_deepCopy(map['settings']) as Map<String, Object?>),
+        };
+      }
+      if (_configCache != null) _applySnifferSetting(_configCache!);
+    } catch (_) {}
+  }
+
+  String _inlineProviderText(JsonMap def) {
+    final definition = def['definition'];
+    if (definition is Map && definition['payload'] is List) {
+      return yaml_codec.yaml.encode({'payload': definition['payload']});
+    }
+    if (definition is Map && definition['proxies'] is List) {
+      return yaml_codec.yaml.encode({'proxies': definition['proxies']});
+    }
+    return '';
+  }
+
+  Future<String?> _providerContentText(JsonMap def) async {
+    final override = _providerOverrides['${def['name']}'];
+    if (override != null) return override;
+    if ('${def['vehicleType']}' == 'Inline') return _inlineProviderText(def);
+    final path = '${def['path'] ?? ''}';
+    if (path.isEmpty) return null;
+    try {
+      final file = File(path);
+      if (await file.exists()) return await file.readAsString();
+    } catch (_) {}
+    return null;
+  }
+
+  Future<List<JsonMap>> _cachedProviderProxies(JsonMap def) async {
+    final text = await _providerContentText(def);
+    if (text == null || text.isEmpty) return const [];
+    try {
+      final definition = def['definition'];
+      return _providerProxiesFromText(
+        '${def['name']}',
+        definition is Map ? definition : const {},
+        text,
+      );
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<List<String>> _cachedProviderProxyNames(JsonMap def) async => [
+    for (final proxy in await _cachedProviderProxies(def))
+      '${proxy['name']}',
+  ];
+
+  Future<int> _providerCount(JsonMap def) async {
+    final text = await _providerContentText(def);
+    if (text == null || text.isEmpty) return 0;
+    try {
+      if (def['kind'] == 'rule') {
+        final payload = _rulePayloadLines(text);
+        if (payload != null) return payload.length;
+        return text
+            .split('\n')
+            .where(
+              (line) =>
+                  line.trim().isNotEmpty && !line.trim().startsWith('#'),
+            )
+            .length;
+      }
+      return (await _cachedProviderProxies(def)).length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  void _validateProviderContent(JsonMap def, String text) {
+    final name = '${def['name']}';
+    if (text.trim().isEmpty) {
+      throw CoreMethodException(
+        code: 'rejected',
+        message: 'provider「$name」内容为空，未更新',
+      );
+    }
+    if (def['kind'] == 'rule') {
+      final format = '${def['format'] ?? ''}';
+      if (format == 'mrs') {
+        throw CoreMethodException(
+          code: 'unsupported',
+          message: 'iOS 暂不支持 MRS 规则集「$name」，未更新',
+        );
+      }
+      final payload = _rulePayloadLines(text);
+      if (format == 'yaml' && payload == null) {
+        throw CoreMethodException(
+          code: 'rejected',
+          message: '规则集「$name」没有 payload 列表，未更新',
+        );
+      }
+      final lines = payload ??
+          [
+            for (final line in text.split('\n'))
+              if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
+                line.trim(),
+          ];
+      if (lines.isEmpty) {
+        throw CoreMethodException(
+          code: 'rejected',
+          message: '规则集「$name」内容为空，未更新',
+        );
+      }
+      return;
+    }
+    final definition = def['definition'];
+    final proxies = _providerProxiesFromText(
+      name,
+      definition is Map ? definition : const {},
+      text,
+    );
+    if (proxies.isEmpty) {
+      throw CoreMethodException(
+        code: 'rejected',
+        message: 'provider「$name」没有可用节点，未更新',
+      );
+    }
+    for (final proxy in proxies) {
+      final issue = _proxyIssue(proxy);
+      if (issue != null) {
+        throw CoreMethodException(
+          code: 'rejected',
+          message: 'provider「$name」节点「${proxy['name']}」不合法：$issue，未更新',
+        );
+      }
+    }
+  }
+
+  String _decodeProviderBytes(String name, List<int> bytes) {
+    if (_isMrsBytes(bytes)) {
+      throw CoreMethodException(
+        code: 'unsupported',
+        message: 'iOS 暂不支持 MRS 规则集「$name」，未更新',
+      );
+    }
+    try {
+      return utf8.decode(bytes);
+    } catch (_) {
+      throw CoreMethodException(
+        code: 'rejected',
+        message: 'provider「$name」不是文本内容，未更新',
+      );
+    }
+  }
+
+  Future<List<int>> _downloadBytes(
+    String url, {
+    Map<String, String> headers = const {},
+  }) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      throw CoreMethodException(
+        code: 'rejected',
+        message: '下载地址不合法：$url',
+      );
+    }
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20);
+    try {
+      final request = await client.getUrl(uri);
+      request.headers.set(HttpHeaders.userAgentHeader, 'FlClash');
+      headers.forEach(request.headers.set);
+      final response = await request.close().timeout(
+        const Duration(seconds: 60),
+      );
+      if (response.statusCode != 200) {
+        throw CoreMethodException(
+          code: 'core_unavailable',
+          message: '下载失败（HTTP ${response.statusCode}）：$url',
+        );
+      }
+      final bytes = <int>[];
+      await for (final chunk in response) {
+        bytes.addAll(chunk);
+        if (bytes.length > 64 * 1024 * 1024) {
+          throw const CoreMethodException(
+            code: 'rejected',
+            message: '下载内容过大，未更新',
+          );
+        }
+      }
+      return bytes;
+    } on CoreMethodException {
+      rethrow;
+    } catch (error) {
+      throw CoreMethodException(
+        code: 'core_unavailable',
+        message: '下载失败：$error',
+      );
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -1403,7 +2407,7 @@ class _IosCoreApi implements CoreApi {
     bool interfaceChanged = false,
   }) async {}
   @override
-  Future<void> clearDnsCache() async {}
+  Future<void> clearDnsCache() async { await _cmd('clearDnsCache'); }
 
   /// Canonical LogLevel names are debug/info/warning/error/silent.
   /// Known aliases fold to them; an unknown level is kept verbatim
@@ -1519,7 +2523,21 @@ class _IosCoreApi implements CoreApi {
   Stream<List<CoreEventDto>> watchEvents({
     bool delays = false,
     bool state = false,
-  }) => const Stream.empty();
+  }) async* {
+    // Seed known delays on subscribe, then live results as they are
+    // tested (testDelay and the proxies poll feed the same cache).
+    if (delays && _delayCache.isNotEmpty) {
+      yield [for (final result in _delayCache.values) DelayEvent(result)];
+    }
+    yield* _events.stream
+        .map(
+          (events) => [
+            for (final event in events)
+              if (delays || event is! DelayEvent) event,
+          ],
+        )
+        .where((events) => events.isNotEmpty);
+  }
 
   @override
   Future<OutboundIp> outboundIp(
@@ -1867,35 +2885,47 @@ Future<List<JsonMap>> _readProviderProxies(
   Recipe recipe,
 ) async {
   final text = await _readProviderFile(name, provider, recipe, 'proxies');
+  return _providerProxiesFromText(name, provider, text);
+}
+
+List<JsonMap> _providerProxiesFromText(
+  String name,
+  Map<dynamic, dynamic> provider,
+  String text,
+) {
   final Object? doc;
   try {
     doc = yaml_codec.loadPlainYaml(text);
   } catch (_) {
     throw CoreMethodException(
       code: 'rejected',
-      message: '本地 provider「$name」不是有效的 YAML，未切换配置',
+      message: 'provider「$name」不是有效的 YAML，未切换配置',
     );
   }
-  final raw = doc is Map ? doc['proxies'] : doc;
-  if (raw is! List) {
-    throw CoreMethodException(
-      code: 'rejected',
-      message: '本地 provider「$name」没有 proxies 列表，未切换配置',
-    );
+  final rawValue = doc is Map ? doc['proxies'] : doc;
+  final List<dynamic> raw;
+  if (rawValue is List) {
+    raw = rawValue;
+  } else {
+    // A side-loaded or downloaded provider may be share links.
+    final links = [
+      for (final line in text.split('\n')) ..._decodeLinkLine(line),
+    ];
+    if (links.isEmpty) {
+      throw CoreMethodException(
+        code: 'rejected',
+        message: 'provider「$name」没有 proxies 列表，未切换配置',
+      );
+    }
+    raw = links;
   }
-  RegExp? filter;
-  RegExp? exclude;
-  try {
-    if (provider['filter'] is String) {
-      filter = RegExp(provider['filter'] as String);
-    }
-    if (provider['exclude-filter'] is String) {
-      exclude = RegExp(provider['exclude-filter'] as String);
-    }
-  } catch (_) {
+  final filterText = provider['filter'];
+  final excludeText = provider['exclude-filter'];
+  if ((filterText is String && _filterIssue(filterText) != null) ||
+      (excludeText is String && _filterIssue(excludeText) != null)) {
     throw CoreMethodException(
       code: 'rejected',
-      message: '本地 provider「$name」的 filter 不是有效正则，未切换配置',
+      message: 'provider「$name」的 filter 不是有效正则，未切换配置',
     );
   }
   var prefix = '';
@@ -1920,8 +2950,10 @@ Future<List<JsonMap>> _readProviderProxies(
   return [
     for (final item in raw)
       if (item is Map && item['name'] != null)
-        if ((filter == null || filter.hasMatch('${item['name']}')) &&
-            (exclude == null || !exclude.hasMatch('${item['name']}')))
+        if ((filterText is! String ||
+                _filterMatches(filterText, '${item['name']}')) &&
+            (excludeText is! String ||
+                !_filterMatches(excludeText, '${item['name']}')))
           {
             ...(_deepCopy(item) as JsonMap),
             'name': '$prefix${item['name']}$suffix',
@@ -2013,8 +3045,9 @@ String _expandRulePayload(
 
 Future<void> _inlineFileProviders(
   Map<String, Object?> config,
-  Recipe recipe,
-) async {
+  Recipe recipe, {
+  Map<String, String> overrides = const {},
+}) async {
   final inlinedNames = <String, List<String>>{};
   var hasRemoteProxyProvider = false;
   final proxyProviders = config['proxy-providers'];
@@ -2022,11 +3055,14 @@ Future<void> _inlineFileProviders(
     for (final name in proxyProviders.keys.toList()) {
       final provider = proxyProviders[name];
       if (provider is! Map) continue;
-      if (!_isFileProvider(provider)) {
+      final override = overrides[name];
+      if (override == null && !_isFileProvider(provider)) {
         hasRemoteProxyProvider = true;
         continue;
       }
-      final proxies = await _readProviderProxies(name, provider, recipe);
+      final proxies = override != null
+          ? _providerProxiesFromText(name, provider, override)
+          : await _readProviderProxies(name, provider, recipe);
       inlinedNames[name] = [for (final proxy in proxies) '${proxy['name']}'];
       final existing = config['proxies'];
       final list = existing is List ? existing : <Object?>[];
@@ -2083,7 +3119,9 @@ Future<void> _inlineFileProviders(
     final fileProviders = <String, ({String behavior, List<String> payload})>{};
     for (final name in ruleProviders.keys.toList()) {
       final provider = ruleProviders[name];
-      if (provider is! Map || !_isFileProvider(provider)) continue;
+      if (provider is! Map) continue;
+      final override = overrides[name];
+      if (override == null && !_isFileProvider(provider)) continue;
       final format = '${provider['format'] ?? 'yaml'}';
       if (format == 'mrs') {
         throw CoreMethodException(
@@ -2091,35 +3129,32 @@ Future<void> _inlineFileProviders(
           message: '本地规则集「$name」是 MRS 格式，无法在 iOS 内联，未切换配置',
         );
       }
-      final text = await _readProviderFile(name, provider, recipe, 'rules');
-      final List<String> payload;
-      if (format == 'text') {
-        payload = [
-          for (final line in text.split('\n'))
-            if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
-              line.trim(),
-        ];
-      } else {
-        final Object? doc;
-        try {
-          doc = yaml_codec.loadPlainYaml(text);
-        } catch (_) {
-          throw CoreMethodException(
-            code: 'rejected',
-            message: '本地规则集「$name」不是有效的 YAML，未切换配置',
-          );
-        }
-        final raw = doc is Map ? doc['payload'] : doc;
-        if (raw is! List) {
-          throw CoreMethodException(
-            code: 'rejected',
-            message: '本地规则集「$name」没有 payload 列表，未切换配置',
-          );
-        }
-        payload = [for (final item in raw) '$item'];
+      final text =
+          override ??
+          await _readProviderFile(name, provider, recipe, 'rules');
+      final yamlPayload = _rulePayloadLines(text);
+      if (format == 'yaml' && yamlPayload == null) {
+        throw CoreMethodException(
+          code: 'rejected',
+          message: '本地规则集「$name」没有 payload 列表，未切换配置',
+        );
+      }
+      final payload = yamlPayload ??
+          [
+            for (final line in text.split('\n'))
+              if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
+                line.trim(),
+          ];
+      if (payload.isEmpty) {
+        throw CoreMethodException(
+          code: 'rejected',
+          message: '本地规则集「$name」没有 payload，未切换配置',
+        );
       }
       fileProviders[name] = (
-        behavior: '${provider['behavior'] ?? 'classical'}',
+        behavior: provider['behavior'] is String
+            ? provider['behavior'] as String
+            : _detectRuleBehavior(payload),
         payload: payload,
       );
       ruleProviders.remove(name);
@@ -2959,6 +3994,442 @@ String _encodeLink(JsonMap proxy) {
     };
   } catch (_) {
     return '';
+  }
+}
+
+String _digestOf(String text) {
+  var hash = 0xcbf29ce484222325;
+  for (final unit in utf8.encode(text)) {
+    hash ^= unit;
+    hash *= 0x100000001b3;
+  }
+  return hash.toUnsigned(64).toRadixString(16).padLeft(16, '0');
+}
+
+bool _isMrsBytes(List<int> bytes) =>
+    bytes.length >= 4 &&
+    bytes[0] == 0x28 &&
+    bytes[1] == 0xb5 &&
+    bytes[2] == 0x2f &&
+    bytes[3] == 0xfd;
+
+/// Payload lines of a YAML rule set, null when the text is not one.
+List<String>? _rulePayloadLines(String text) {
+  try {
+    final doc = yaml_codec.loadPlainYaml(text);
+    final raw = doc is Map ? doc['payload'] : doc;
+    if (raw is List) return [for (final item in raw) '$item'];
+  } catch (_) {}
+  return null;
+}
+
+bool _isCidr(String value) {
+  final slash = value.lastIndexOf('/');
+  if (slash <= 0) return false;
+  final address = InternetAddress.tryParse(value.substring(0, slash));
+  final prefix = int.tryParse(value.substring(slash + 1));
+  if (address == null || prefix == null) return false;
+  return prefix >= 0 &&
+      prefix <= (address.type == InternetAddressType.IPv6 ? 128 : 32);
+}
+
+String _detectRuleBehavior(List<String> lines) {
+  if (lines.every(_isCidr)) return 'ipcidr';
+  final domainLike = RegExp(r'^\+?\.?[A-Za-z0-9_*.-]+$');
+  if (lines.every((line) => !line.contains(',') && domainLike.hasMatch(line))) {
+    return 'domain';
+  }
+  return 'classical';
+}
+
+String _ruleTypeOf(String rule) {
+  final comma = rule.indexOf(',');
+  return (comma < 0 ? rule : rule.substring(0, comma)).trim().toUpperCase();
+}
+
+JsonMap _ruleTableEntry(String rule) {
+  final parts = rule.split(',');
+  final type = _ruleTypeOf(rule);
+  if (type == 'MATCH' || parts.length < 2) {
+    return {'type': type, 'payload': ''};
+  }
+  if (const {'AND', 'OR', 'NOT'}.contains(type)) {
+    final close = rule.lastIndexOf('),');
+    return {
+      'type': type,
+      'payload': close < 0 ? '' : rule.substring(type.length + 1, close + 1),
+    };
+  }
+  return {'type': type, 'payload': parts[1].trim()};
+}
+
+/// Why a filter regex would be rejected, in mihomo's RE2 dialect:
+/// backtick-separated parts, inline flags, no lookaround/backrefs.
+String? _filterIssue(String filter) {
+  for (final part in filter.split('`')) {
+    if (part.isEmpty) continue;
+    if (RegExp(r'\(\?<?[=!]').hasMatch(part)) {
+      return '正则不支持前瞻/后顾（RE2）：$part';
+    }
+    if (RegExp(r'\\[1-9]|\\k<|\(\?>').hasMatch(part)) {
+      return '正则不支持反向引用（RE2）：$part';
+    }
+    try {
+      _compileFilterPart(part);
+    } catch (_) {
+      return '正则不合法：$part';
+    }
+  }
+  return null;
+}
+
+RegExp _compileFilterPart(String part) {
+  var pattern = part;
+  var caseSensitive = true;
+  var multiLine = false;
+  var dotAll = false;
+  // RE2 inline flags Dart cannot parse: (?i), (?i:...), (?P<name>...)
+  pattern = pattern.replaceAllMapped(
+    RegExp(r'\(\?([imsU]+)([:)])'),
+    (match) {
+      final flags = match.group(1)!;
+      if (flags.contains('i')) caseSensitive = false;
+      if (flags.contains('m')) multiLine = true;
+      if (flags.contains('s')) dotAll = true;
+      return match.group(2) == ':' ? '(?:' : '';
+    },
+  );
+  pattern = pattern.replaceAll('(?P<', '(?<');
+  return RegExp(
+    pattern,
+    caseSensitive: caseSensitive,
+    multiLine: multiLine,
+    dotAll: dotAll,
+  );
+}
+
+bool _filterMatches(String filter, String value) {
+  for (final part in filter.split('`')) {
+    if (part.isEmpty) continue;
+    try {
+      if (_compileFilterPart(part).hasMatch(value)) return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  return false;
+}
+
+const _proxyTypes = {
+  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'anytls', 'hysteria2',
+  'hysteria', 'tuic', 'wireguard', 'socks5', 'http', 'snell', 'ssh',
+  'mieru', 'easytier', 'shadowquic', 'gost-relay', 'sudoku', 'masque',
+  'trusttunnel', 'openvpn', 'zerotier', 'direct', 'dns', 'reject',
+  'rematch', 'pass', 'relay',
+};
+
+const _noServerTypes = {
+  'direct', 'dns', 'reject', 'rematch', 'pass', 'wireguard', 'zerotier',
+  'easytier',
+};
+
+const _requiredProxyFields = <String, List<String>>{
+  'ss': ['cipher', 'password'],
+  'ssr': ['cipher', 'password'],
+  'vmess': ['uuid'],
+  'vless': ['uuid'],
+  'trojan': ['password'],
+  'anytls': ['password'],
+  'tuic': ['password'],
+  'snell': ['psk'],
+  'wireguard': ['private-key'],
+};
+
+/// First clear defect in one proxy definition, null when usable.
+/// Deliberately conservative: only what the core would refuse.
+String? _proxyIssue(JsonMap proxy) {
+  final name = proxy['name'];
+  if (name is! String || name.trim().isEmpty) return '节点缺少名称';
+  final type = proxy['type'];
+  if (type is! String || type.isEmpty) return '节点「$name」缺少类型';
+  if (!_proxyTypes.contains(type.toLowerCase())) {
+    return '节点「$name」类型「$type」不受支持';
+  }
+  final kind = type.toLowerCase();
+  if (!_noServerTypes.contains(kind)) {
+    final server = proxy['server'];
+    if (server is! String || server.trim().isEmpty) {
+      return '节点「$name」缺少服务器地址';
+    }
+    if (server.contains(' ') || server.contains('://')) {
+      return '节点「$name」服务器地址不合法';
+    }
+    final port = _intValue(proxy['port']);
+    if (port == null || port < 1 || port > 65535) {
+      return '节点「$name」端口不合法';
+    }
+  }
+  for (final field in _requiredProxyFields[kind] ?? const <String>[]) {
+    final value = proxy[field];
+    if (value == null || '$value'.isEmpty) {
+      return '节点「$name」缺少 $field';
+    }
+  }
+  if (kind == 'hysteria2' &&
+      (proxy['password'] == null || '${proxy['password']}'.isEmpty)) {
+    return '节点「$name」缺少 password';
+  }
+  if (kind == 'hysteria' &&
+      (proxy['auth-str'] == null || '${proxy['auth-str']}'.isEmpty) &&
+      (proxy['auth_str'] == null || '${proxy['auth_str']}'.isEmpty)) {
+    return '节点「$name」缺少 auth-str';
+  }
+  if (kind == 'wireguard' &&
+      proxy['public-key'] == null &&
+      proxy['peers'] == null) {
+    return '节点「$name」缺少 public-key/peers';
+  }
+  final network = proxy['network'];
+  if (network != null &&
+      !const {
+        'tcp', 'ws', 'grpc', 'h2', 'http', 'xhttp', 'splithttp',
+        'httpupgrade', 'kcp', 'quic',
+      }.contains('$network'.toLowerCase())) {
+    return '节点「$name」传输类型「$network」不受支持';
+  }
+  final reality = proxy['reality-opts'];
+  if (reality is Map &&
+      (reality['public-key'] == null ||
+          '${reality['public-key']}'.isEmpty)) {
+    return '节点「$name」reality 缺少 public-key';
+  }
+  return null;
+}
+
+const _ruleTypes = {
+  'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'DOMAIN-REGEX',
+  'DOMAIN-WILDCARD', 'GEOSITE', 'GEOIP', 'IP-CIDR', 'IP-CIDR6',
+  'IP-SUFFIX', 'IP-ASN', 'SRC-GEOIP', 'SRC-IP-ASN', 'SRC-IP-CIDR',
+  'SRC-IP-SUFFIX', 'SRC-PORT', 'DST-PORT', 'IN-PORT', 'IN-TYPE',
+  'IN-USER', 'IN-NAME', 'PROCESS-NAME', 'PROCESS-PATH',
+  'PROCESS-NAME-REGEX', 'PROCESS-PATH-REGEX', 'UID', 'NETWORK', 'DSCP',
+  'RULE-SET', 'AND', 'OR', 'NOT', 'SUB-RULE', 'MATCH', 'FINAL',
+  'REMATCH-NAME',
+};
+
+const _groupTypes = {
+  'select', 'url-test', 'fallback', 'load-balance', 'relay',
+};
+
+/// Validates the composed config the way the tunnel core would
+/// refuse it, so preview/apply fail here with a named cause instead
+/// of the tunnel dying on start. Conservative: unknown references
+/// pass while an HTTP proxy provider could still supply them.
+void _validateComposed(Map<String, Object?> config) {
+  Never fail(String message) =>
+      throw CoreMethodException(code: 'rejected', message: '配置校验失败：$message');
+
+  for (final section in const ['dns', 'sniffer', 'tun', 'ntp']) {
+    final value = config[section];
+    if (value != null && value is! Map) fail('$section 不是映射');
+  }
+  final sniffer = config['sniffer'];
+  if (sniffer is Map &&
+      sniffer['enable'] != null &&
+      sniffer['enable'] is! bool) {
+    fail('sniffer.enable 不是布尔值');
+  }
+  final mode = config['mode'];
+  if (mode != null &&
+      !const {'rule', 'global', 'direct'}.contains('$mode'.toLowerCase())) {
+    fail('mode「$mode」不合法');
+  }
+
+  final outboundNames = <String>{
+    'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS',
+  };
+  final proxies = config['proxies'];
+  if (proxies != null && proxies is! List) fail('proxies 不是列表');
+  if (proxies is List) {
+    for (final item in proxies) {
+      if (item is! Map) fail('proxies 里有非映射条目');
+      final issue = _proxyIssue(_deepCopy(item) as JsonMap);
+      if (issue != null) fail(issue);
+      final name = '${item['name']}';
+      if (!outboundNames.add(name)) fail('出站名称「$name」重复');
+    }
+  }
+
+  final proxyProviders = config['proxy-providers'];
+  if (proxyProviders != null && proxyProviders is! Map) {
+    fail('proxy-providers 不是映射');
+  }
+  final hasRemoteProviders =
+      proxyProviders is Map && proxyProviders.isNotEmpty;
+  if (proxyProviders is Map) {
+    for (final entry in proxyProviders.entries) {
+      final provider = entry.value;
+      if (provider is! Map) fail('proxy-provider「${entry.key}」不是映射');
+      final type = '${provider['type'] ?? ''}'.toLowerCase();
+      if (type == 'http' &&
+          (provider['url'] == null || '${provider['url']}'.isEmpty)) {
+        fail('proxy-provider「${entry.key}」缺少 url');
+      }
+      for (final key in const ['filter', 'exclude-filter']) {
+        final filter = provider[key];
+        if (filter is String && _filterIssue(filter) != null) {
+          fail('proxy-provider「${entry.key}」的 $key 正则不合法');
+        }
+      }
+    }
+  }
+  final ruleProviders = config['rule-providers'];
+  if (ruleProviders != null && ruleProviders is! Map) {
+    fail('rule-providers 不是映射');
+  }
+  if (ruleProviders is Map) {
+    for (final entry in ruleProviders.entries) {
+      final provider = entry.value;
+      if (provider is! Map) fail('rule-provider「${entry.key}」不是映射');
+      final behavior = provider['behavior'];
+      if (behavior != null &&
+          !const {
+            'domain', 'ipcidr', 'classical',
+          }.contains('$behavior'.toLowerCase())) {
+        fail('rule-provider「${entry.key}」behavior「$behavior」不合法');
+      }
+      final format = provider['format'];
+      if (format != null &&
+          !const {'yaml', 'text', 'mrs'}.contains('$format'.toLowerCase())) {
+        fail('rule-provider「${entry.key}」format「$format」不合法');
+      }
+      final type = '${provider['type'] ?? ''}'.toLowerCase();
+      if (type == 'http' &&
+          (provider['url'] == null || '${provider['url']}'.isEmpty)) {
+        fail('rule-provider「${entry.key}」缺少 url');
+      }
+    }
+  }
+
+  final groups = config['proxy-groups'];
+  if (groups != null && groups is! List) fail('proxy-groups 不是列表');
+  final groupMembers = <String, List<String>>{};
+  if (groups is List) {
+    for (final item in groups) {
+      if (item is! Map) fail('proxy-groups 里有非映射条目');
+      final name = item['name'];
+      if (name is! String || name.trim().isEmpty) fail('代理组缺少名称');
+      final type = '${item['type'] ?? 'select'}'.toLowerCase();
+      if (!_groupTypes.contains(type)) {
+        fail('代理组「$name」类型「$type」不受支持');
+      }
+      if (!outboundNames.add(name)) fail('出站名称「$name」重复');
+      final members = item['proxies'];
+      if (members != null && members is! List) {
+        fail('代理组「$name」的 proxies 不是列表');
+      }
+      groupMembers[name] = [
+        if (members is List) for (final member in members) '$member',
+      ];
+      final use = item['use'];
+      if (use is List) {
+        for (final item in use) {
+          if (!(proxyProviders is Map &&
+              proxyProviders.containsKey('$item'))) {
+            fail('代理组「$name」引用了不存在的 provider「$item」');
+          }
+        }
+      }
+      for (final key in const ['filter', 'exclude-filter']) {
+        final filter = item[key];
+        if (filter is String && _filterIssue(filter) != null) {
+          fail('代理组「$name」的 $key 正则不合法');
+        }
+      }
+    }
+    if (!hasRemoteProviders) {
+      for (final entry in groupMembers.entries) {
+        for (final member in entry.value) {
+          if (!outboundNames.contains(member) && member != 'GLOBAL') {
+            fail('代理组「${entry.key}」引用了不存在的出站「$member」');
+          }
+        }
+      }
+    }
+  }
+  outboundNames.add('GLOBAL');
+
+  void validateRules(Object? rules, String where) {
+    if (rules == null) return;
+    if (rules is! List) fail('$where 不是列表');
+    for (final item in rules) {
+      if (item is! String || item.trim().isEmpty) {
+        fail('$where 里有空规则');
+      }
+      final rule = item.trim();
+      final type = _ruleTypeOf(rule);
+      if (!_ruleTypes.contains(type)) fail('规则类型「$type」不受支持：$rule');
+      final String target;
+      if (type == 'MATCH' || type == 'FINAL') {
+        final parts = rule.split(',');
+        if (parts.length < 2 || parts[1].trim().isEmpty) {
+          fail('MATCH 规则缺少目标：$rule');
+        }
+        target = parts[1].trim();
+      } else if (const {'AND', 'OR', 'NOT'}.contains(type)) {
+        final close = rule.lastIndexOf('),');
+        if (close < 0) fail('逻辑规则缺少目标：$rule');
+        target = rule.substring(close + 2).split(',').first.trim();
+        if (target.isEmpty) fail('逻辑规则缺少目标：$rule');
+      } else {
+        final parts = rule.split(',');
+        if (parts.length < 3) fail('规则缺少目标：$rule');
+        final payload = parts[1].trim();
+        if (payload.isEmpty) fail('规则缺少匹配内容：$rule');
+        if (const {'IP-CIDR', 'IP-CIDR6', 'SRC-IP-CIDR'}.contains(type) &&
+            !_isCidr(payload)) {
+          fail('规则 CIDR 不合法：$rule');
+        }
+        if (const {'DST-PORT', 'SRC-PORT', 'IN-PORT'}.contains(type)) {
+          for (final token in payload.split('/')) {
+            for (final bound in token.split('-')) {
+              final port = int.tryParse(bound.trim());
+              if (port == null || port < 0 || port > 65535) {
+                fail('规则端口不合法：$rule');
+              }
+            }
+          }
+        }
+        if (type == 'RULE-SET' &&
+            !(ruleProviders is Map && ruleProviders.containsKey(payload))) {
+          fail('规则引用了不存在的规则集「$payload」');
+        }
+        target = const {'no-resolve', 'src'}.contains(parts.last.trim())
+            ? parts[parts.length - 2].trim()
+            : parts.last.trim();
+        if (target.isEmpty) fail('规则缺少目标：$rule');
+        if (type == 'SUB-RULE') {
+          // SUB-RULE,((condition)),name — the name is the target.
+          final subRules = config['sub-rules'];
+          if (!(subRules is Map && subRules.containsKey(target))) {
+            fail('规则引用了不存在的子规则「$target」');
+          }
+          continue;
+        }
+      }
+      if (!hasRemoteProviders && !outboundNames.contains(target)) {
+        fail('规则目标「$target」不存在：$rule');
+      }
+    }
+  }
+
+  validateRules(config['rules'], 'rules');
+  final subRules = config['sub-rules'];
+  if (subRules != null) {
+    if (subRules is! Map) fail('sub-rules 不是映射');
+    for (final entry in subRules.entries) {
+      validateRules(entry.value, 'sub-rules.${entry.key}');
+    }
   }
 }
 
