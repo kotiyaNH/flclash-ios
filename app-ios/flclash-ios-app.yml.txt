@@ -143,14 +143,19 @@ jobs:
         id: upstream
         continue-on-error: true
         run: |
-          set -eu
-          git clone --filter=blob:none "$FLCLASH_REPO" /tmp/flclash
-          cd /tmp/flclash
-          git checkout "$FLCLASH_COMMIT"
-          git config url."https://github.com/".insteadOf "git@github.com:"
-          git submodule update --init --depth 1 plugins/prism_ui concord
-          cp -R "$GITHUB_WORKSPACE/app-ios/overlay/." .
-          python3 "$GITHUB_WORKSPACE/app-ios/tools/apply_overlay.py" | tee /tmp/appios/overlay.txt
+          set -o pipefail
+          {
+            set -eu
+            git clone --filter=blob:none "$FLCLASH_REPO" /tmp/flclash
+            cd /tmp/flclash
+            git checkout "$FLCLASH_COMMIT"
+            # 子模块克隆是子进程，本地 insteadOf 不生效，必须全局改写 SSH->HTTPS
+            git config --global url."https://github.com/".insteadOf "git@github.com:"
+            git submodule sync --recursive
+            git submodule update --init --depth 1 plugins/prism_ui concord
+            cp -R "$GITHUB_WORKSPACE/app-ios/overlay/." .
+            python3 "$GITHUB_WORKSPACE/app-ios/tools/apply_overlay.py"
+          } 2>&1 | tee /tmp/appios/upstream.log | tail -40
 
       - name: 装 Flutter
         id: flutter
@@ -280,6 +285,7 @@ jobs:
             echo
             echo "## 环境"; echo '```'; cat /tmp/appios/env.txt /tmp/appios/flutter.txt 2>/dev/null || true; echo '```'
             echo "## overlay"; echo '```'; cat /tmp/appios/overlay.txt 2>/dev/null || echo "(无)"; echo '```'
+            echo "## upstream 日志尾部（最后 80 行）"; echo '```'; tail -80 /tmp/appios/upstream.log 2>/dev/null || echo "(无)"; echo '```'
             echo "## 验包"; echo '```'; cat /tmp/appios/verify.txt 2>/dev/null || echo "(未验包)"; echo '```'
             for p in core tunnel pubget analyze flutter-build; do
               if [ -f /tmp/appios/$p.log ]; then
