@@ -103,7 +103,7 @@ jobs:
           # 链接前先验入口符号，缺了不用等 xcodebuild 才发现
           # 先落文件再 grep：pipefail 下 grep -q 提前退出会让 nm 吃 SIGPIPE 误报失败
           nm -gU "$SRC" > /tmp/proto/core-symbols.txt
-          grep -q ' T _concord_start$' /tmp/proto/core-symbols.txt
+          for sym in _concord_start _concord_memory_pressure _concord_open_callback _concord_send _concord_close _concord_adopt_fd; do grep -q " T ${sym}$" /tmp/proto/core-symbols.txt || { echo "❌ 缺失符号 $sym"; exit 1; }; done
 
       # ---- geo 种子数据（下到扩展资源，首启由扩展拷进核心 home 目录）----
       - name: 准备 geo 数据（Country.mmdb + GeoSite.dat）
@@ -371,7 +371,7 @@ jobs:
             echo "- 验包: $OUT_VERIFY"
             echo
             echo "## 环境"; echo '```'
-            cat /tmp/proto/env.txt /tmp/proto/toolchain.txt /tmp/proto/bridge.txt /tmp/proto/align.txt 2>/dev/null
+            cat /tmp/proto/env.txt /tmp/proto/toolchain.txt /tmp/proto/bridge.txt /tmp/proto/align.txt 2>/dev/null || true
             echo '```'
             echo "## 核心静态库"; echo '```'; cat /tmp/proto/core-artifact.txt 2>/dev/null || echo "(无)"; echo '```'
             echo "## geo 数据"; echo '```'; cat /tmp/proto/geo.txt 2>/dev/null || echo "(无)"; echo '```'
