@@ -87,6 +87,72 @@ edit("lib/models/config.dart",
      "final List<DashboardWidget> platformDefaultDashboardWidgets = system.isAndroid",
      "final List<DashboardWidget> platformDefaultDashboardWidgets =\n    (system.isAndroid || system.isIOS)")
 
+
+# iOS has no RustLib: every "not Android = desktop Rust" else-branch on the
+# startup path must be gated, or first frame throws -> ErrorWidget ->
+# navigator never mounts -> application.dart exit(0) (silent flash-exit).
+edit("lib/manager/connectivity_manager.dart",
+     "(system.isAndroid ? app!.networkChanges : networkChanges());",
+     "(system.isAndroid\n            ? app!.networkChanges\n"
+     "            : system.isIOS\n"
+     "                ? const Stream<NetworkState>.empty()\n"
+     "                : networkChanges());")
+edit("lib/common/link.dart",
+     "      Platform.isAndroid ? androidLinks() : desktopLinks();",
+     "      Platform.isAndroid\n"
+     "          ? androidLinks()\n"
+     "          : Platform.isIOS\n"
+     "              ? const Stream<Uri>.empty()\n"
+     "              : desktopLinks();")
+edit("lib/plugins/wifi_ssid.dart",
+     "  WifiSsidHost _host = system.isAndroid\n"
+     "      ? const AndroidWifiSsidHost()\n"
+     "      : const _RustWifiSsidHost();",
+     "  WifiSsidHost _host = system.isAndroid\n"
+     "      ? const AndroidWifiSsidHost()\n"
+     "      : system.isIOS\n"
+     "          ? const _IosWifiSsidHost()\n"
+     "          : const _RustWifiSsidHost();")
+wifi = root / "lib/plugins/wifi_ssid.dart"
+wifi.write_text(wifi.read_text() + """
+
+/// iOS: SSID needs HotspotConfiguration entitlement + location permission;
+/// answer denied/null instead of touching the uninitialized RustLib.
+class _IosWifiSsidHost implements WifiSsidHost {
+  const _IosWifiSsidHost();
+
+  @override
+  Future<String?> getSsid() async => null;
+
+  @override
+  Future<rust.WifiSsidPermission> checkPermission() async =>
+      rust.WifiSsidPermission.denied;
+
+  @override
+  Future<rust.WifiSsidPermission> requestPermission() async =>
+      rust.WifiSsidPermission.denied;
+}
+""")
+print("patched lib/plugins/wifi_ssid.dart (IosWifiSsidHost)")
+
+# Never silently exit(0) on first frame: log and retry attach next frame.
+edit("lib/application.dart",
+     "      if (globalState.navigatorKey.currentContext != null) {\n"
+     "        await bootstrap.attach();\n"
+     "      } else {\n"
+     "        exit(0);\n"
+     "      }",
+     "      if (globalState.navigatorKey.currentContext != null) {\n"
+     "        await bootstrap.attach();\n"
+     "      } else if (Platform.isIOS) {\n"
+     "        commonPrint.log('navigator not mounted on first frame, retrying attach');\n"
+     "        WidgetsBinding.instance.addPostFrameCallback((_) async {\n"
+     "          await bootstrap.attach();\n"
+     "        });\n"
+     "      } else {\n"
+     "        exit(0);\n"
+     "      }")
+
 if failures:
     print("\nFAILED anchors:")
     for f in failures:

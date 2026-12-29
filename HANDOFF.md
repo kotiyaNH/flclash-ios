@@ -1,5 +1,17 @@
 # HANDOFF
 
+## 2026-12-29 原版 UI 包真机闪退修复
+
+- 根因（双路审计）：首帧 ConnectivityManager 走 else 桌面分支调未初始化
+  RustLib networkChanges 抛错→ErrorWidget→Navigator 未挂载→
+  application.dart exit(0) 无声闪退；link/wifi 同类 else-Rust 触点一并门控，
+  exit(0) 改 iOS 记日志重试 attach。
+- AppDelegate 旧式注册与 UIScene 模板冲突：改 FlutterImplicitEngineDelegate
+  didInitializeImplicitFlutterEngine 注册插件与双通道（window 时为 nil）。
+- 打包：Mach-O 统一 chmod 755、删 Frameworks 旧 ad-hoc _CodeSignature，
+  防 ESign 漏签 App/sqlite3 被 dyld 瞬杀。workflow txt 已改，实际 workflow
+  须浏览器整文件替换后才生效。
+
 ## 2026-12-29 原版 Flutter UI 整包集成（app-ios overlay）
 
 - kotiya 批准处理已克隆上游代码。仓内只放 overlay（app-ios/），CI 克隆

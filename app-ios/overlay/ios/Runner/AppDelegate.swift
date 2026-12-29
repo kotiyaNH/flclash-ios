@@ -3,7 +3,7 @@ import NetworkExtension
 import UIKit
 
 @main
-@objc class AppDelegate: FlutterAppDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let providerBundleIdentifier = "com.lalve.livecontainer.tunnel"
   private var manager: NETunnelProviderManager?
 
@@ -11,10 +11,17 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
-    GeneratedPluginRegistrant.register(with: self)
-    if let controller = window?.rootViewController as? FlutterViewController {
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  // UIScene template (Flutter 3.41+): window/engine do not exist yet in
+  // didFinishLaunching; plugins and channels must register here.
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let messenger = engineBridge.applicationRegistrar.messenger()
+    do {
       let tunnel = FlutterMethodChannel(
-        name: "flclash/ios_tunnel", binaryMessenger: controller.binaryMessenger)
+        name: "flclash/ios_tunnel", binaryMessenger: messenger)
       tunnel.setMethodCallHandler { [weak self] call, result in
         guard let self else { result(nil); return }
         switch call.method {
@@ -32,7 +39,7 @@ import UIKit
       }
       // Subset of the Android app channel the Dart side may call on iOS.
       let app = FlutterMethodChannel(
-        name: "com.follow.clash/app", binaryMessenger: controller.binaryMessenger)
+        name: "com.follow.clash/app", binaryMessenger: messenger)
       app.setMethodCallHandler { call, result in
         switch call.method {
         case "getDeviceInfo":
@@ -59,7 +66,6 @@ import UIKit
         }
       }
     }
-    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
   private func loadManager() async -> NETunnelProviderManager? {
