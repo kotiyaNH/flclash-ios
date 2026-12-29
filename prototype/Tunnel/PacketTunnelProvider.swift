@@ -1,4 +1,5 @@
 import CoreFoundation
+import Darwin
 import Foundation
 import Network
 import NetworkExtension
@@ -313,7 +314,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         //    （WireGuard/sing-box 同款 KVC）。fd 所有权归 packetFlow，必须 dup
         //    一份再交核心——concord_adopt_fd 接管并负责关闭交过去的那份。
         mark(.tunnelFD)
-        let rawFD = try tunnelFileDescriptor()
+        let rawFD = try await acquireTunnelFD()
         let dupFD = dup(rawFD)
         guard dupFD >= 0 else {
             throw TunnelError.duplicateFDFailed(errno: errno)
@@ -550,13 +551,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
-    private func tunnelFileDescriptor() throws -> Int32 {
-        guard let value = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? NSNumber else {
-            throw TunnelError.tunnelFDUnavailable
+    /// 拿 utun fd：KVC 优先，失败全量扫描打开的 fd 找 utun 接口。
+    /// 真机二测（iOS 26）KVC socket.fileDescriptor 返回不可用，故扫描兜底：
+    /// getsockopt(SYSPROTO_CONTROL, UTUN_OPT_IFNAME) 命中 utun* 即隧道 fd
+    /// （sing-box/WireGuard 同款）。settings 刚生效 fd 可能未就绪，重试 10 次。
+    private func acquireTunnelFD() async throws -> Int32 {
+        var diagnostics: [String] = []
+        for attempt in 1...10 {
+            if let value = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? NSNumber,
+               value.int32Value >= 0 {
+                core.appendLog("utun fd 经 KVC 取得：\(value.int32Value)（第 \(attempt) 次）")
+                return value.int32Value
+            }
+            let scan = Self.scanUTunFDs()
+            if let hit = scan.hits.first {
+                core.appendLog("utun fd 经扫描取得：fd=\(hit.fd) 接口=\(hit.name)"
+                    + "（第 \(attempt) 次，打开 fd 共 \(scan.openCount) 个，utun 候选 \(scan.hits.count) 个）")
+                return hit.fd
+            }
+            diagnostics = ["KVC 不可用",
+                           "扫描打开 fd \(scan.openCount) 个、utun 候选 0 个"]
+            if attempt < 10 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
         }
-        let fd = value.int32Value
-        guard fd >= 0 else { throw TunnelError.tunnelFDUnavailable }
-        return fd
+        throw TunnelError.tunnelFDUnavailable(detail: diagnostics.joined(separator: "；")
+            + "；重试 10 次仍无 utun fd")
+    }
+
+    private static func scanUTunFDs() -> (openCount: Int, hits: [(fd: Int32, name: String)]) {
+        // Darwin 常量：SYSPROTO_CONTROL=2，UTUN_OPT_IFNAME=2。
+        var openCount = 0
+        var hits: [(fd: Int32, name: String)] = []
+        for fd in Int32(0)...Int32(1023) {
+            if fcntl(fd, F_GETFD) == -1 { continue }
+            openCount += 1
+            var buffer = [CChar](repeating: 0, count: 64)
+            var length = socklen_t(buffer.count)
+            let rc = getsockopt(fd, 2, 2, &buffer, &length)
+            guard rc == 0, length > 1 else { continue }
+            let name = String(cString: buffer)
+            if name.hasPrefix("utun") {
+                hits.append((fd: fd, name: name))
+            }
+        }
+        return (openCount, hits)
     }
 
     private func prepareHome() throws -> URL {
@@ -2092,7 +2131,7 @@ private struct CommandError: LocalizedError {
 enum TunnelError: LocalizedError {
     case missingConfig
     case invalidMode(String)
-    case tunnelFDUnavailable
+    case tunnelFDUnavailable(detail: String)
     case duplicateFDFailed(errno: Int32)
     case adoptFDFailed
 
@@ -2102,8 +2141,8 @@ enum TunnelError: LocalizedError {
             return "providerConfiguration 缺少 yaml 配置"
         case .invalidMode(let mode):
             return "providerConfiguration mode 不合法：\(mode)（只支持 rule/global/direct）"
-        case .tunnelFDUnavailable:
-            return "拿不到 utun fd（packetFlow socket.fileDescriptor 不可用）"
+        case .tunnelFDUnavailable(let detail):
+            return "拿不到 utun fd：\(detail)"
         case .duplicateFDFailed(let code):
             return "dup utun fd 失败（errno=\(code)）"
         case .adoptFDFailed:
