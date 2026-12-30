@@ -1,10 +1,10 @@
 # FlClash iOS 探针构建结果
 
 - 结论：✅ 成功，FlClashProbe-unsigned.ipa 已产出（artifact: FlClashProbe-unsigned-ipa）
-- Run：https://github.com/kotiyaNH/flclash-ios/actions/runs/52349444699
-- 触发提交：8130bd0665df7fbdfb60e59002ec0563c1ee9fee
+- Run：https://github.com/kotiyaNH/flclash-ios/actions/runs/52689347128
+- 触发提交：15f1e5a28545a816a5f2ec4af09419d11646232c
 - Runner：macos-26（GitHub 免费通道）
-- 时间（UTC）：2026-12-28 17:39:14
+- 时间（UTC）：2026-12-30 05:47:12
 
 ## 构建步骤
 - ✅ 安装 XcodeGen
@@ -25,15 +25,15 @@
 Archive:  /Users/runner/work/flclash-ios/flclash-ios/FlClashProbe-unsigned.ipa
   Length      Date    Time    Name
 ---------  ---------- -----   ----
-        0  12-28-2026 17:39   Payload/
-        0  12-28-2026 17:39   Payload/FlClashProbe.app/
-        0  12-28-2026 17:39   Payload/FlClashProbe.app/PlugIns/
-        0  12-28-2026 17:39   Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/
-    85584  12-28-2026 17:39   Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/FlClashTunnel
-      985  12-28-2026 17:39   Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/Info.plist
-   197304  12-28-2026 17:39   Payload/FlClashProbe.app/FlClashProbe
-     1213  12-28-2026 17:39   Payload/FlClashProbe.app/Info.plist
-        8  12-28-2026 17:39   Payload/FlClashProbe.app/PkgInfo
+        0  12-30-2026 05:47   Payload/
+        0  12-30-2026 05:47   Payload/FlClashProbe.app/
+        0  12-30-2026 05:47   Payload/FlClashProbe.app/PlugIns/
+        0  12-30-2026 05:47   Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/
+    85584  12-30-2026 05:47   Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/FlClashTunnel
+      985  12-30-2026 05:47   Payload/FlClashProbe.app/PlugIns/FlClashTunnel.appex/Info.plist
+   197304  12-30-2026 05:47   Payload/FlClashProbe.app/FlClashProbe
+     1213  12-30-2026 05:47   Payload/FlClashProbe.app/Info.plist
+        8  12-30-2026 05:47   Payload/FlClashProbe.app/PkgInfo
 ---------                     -------
    285094                     9 files
 ```
