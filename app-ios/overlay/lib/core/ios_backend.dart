@@ -98,6 +98,7 @@ class _IosCoreApi implements CoreApi {
   String _name = 'FlClash';
   Map<String, String> _selection = {};
   String _mode = 'rule';
+  bool _modePatched = false;
   bool _running = false;
   int _seq = 0;
   String _home = '';
@@ -440,7 +441,7 @@ class _IosCoreApi implements CoreApi {
           );
           _yaml = composed.yaml;
           _name = composed.name;
-          if (composed.mode != null) _mode = composed.mode!;
+          if (composed.mode != null && !_modePatched) _mode = composed.mode!;
           _configCache = composed.config;
           _providerDefs = composed.providers;
           _recipeCache = recipe;
@@ -716,15 +717,12 @@ class _IosCoreApi implements CoreApi {
             message: '模式切换未生效：核心当前为 $_mode',
           );
         }
-        if (resp['confirmed'] != true) {
-          throw const CoreMethodException(
-            code: 'rejected',
-            message: '模式已下发，但未能回读确认',
-          );
-        }
+        // confirmed=false only means read-back failed; core.patch
+        // already succeeded, throwing would revert the UI switch.
       } else {
         _mode = patch.mode!;
       }
+      _modePatched = true;
     }
     if (settings.isNotEmpty) {
       _patchedSettingKeys.addAll(settings.keys);
@@ -1225,11 +1223,23 @@ class _IosCoreApi implements CoreApi {
         message: '隧道未运行，无法测速',
       );
     }
-    final map = await _cmd('delay', {
-      'name': proxy,
-      if (url != null) 'url': url,
-      if (timeout != null) 'timeout': timeout,
-    });
+    final testUrl = (url == null || url.isEmpty)
+        ? 'https://www.gstatic.com/generate_204'
+        : url;
+    Map<String, Object?> map;
+    try {
+      map = await _cmd('delay', {
+        'name': proxy,
+        'url': testUrl,
+        'timeout': timeout ?? 8000,
+      }, const Duration(seconds: 35));
+    } catch (_) {
+      map = await _cmd('delay', {
+        'name': proxy,
+        'url': testUrl,
+        'timeout': timeout ?? 8000,
+      }, const Duration(seconds: 35));
+    }
     final result = DelayResult(
       name: proxy,
       url: '${map['url'] ?? url ?? ''}',
