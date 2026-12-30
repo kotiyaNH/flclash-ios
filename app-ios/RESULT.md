@@ -1,10 +1,10 @@
 # FlClash iOS 原版 UI 构建结果
 
-- 结论：❌ 未通过，见下方各步与日志尾部
-- run: https://github.com/kotiyaNH/flclash-ios/actions/runs/52689734297
-- 触发提交: f7667abb0367a15fbb51b9e45eb2b2d989e304c1
+- 结论：✅ 成功，FlClash-iOS-unsigned.ipa 已产出（artifact: FlClash-iOS-unsigned-ipa）
+- run: https://github.com/kotiyaNH/flclash-ios/actions/runs/52724608606
+- 触发提交: 59b92e43fed6a5f4d0144e7aeb14f7c45d4122eb
 - runner: macos-15
-- 时间（UTC）: 2026-12-30 06:12:45
+- 时间（UTC）: 2026-12-30 10:18:22
 
 ## 各步结果
 - concord 克隆: success
@@ -15,8 +15,8 @@
 - 上游+overlay: success
 - Flutter 安装: success
 - Flutter 构建: success
-- 打包: failure
-- 验包: skipped
+- 打包: success
+- 验包: success
 
 ## 环境
 ```
@@ -122,35 +122,132 @@ overlay applied
 ```
 geo tag=latest base=https://github.com/MetaCubeX/meta-rules-dat/releases/download strict_pin=false include_asn=true
 total 41376
--rw-r--r--  1 runner  staff   8.7M Dec 30 06:07 ASN.mmdb
--rw-r--r--  1 runner  staff    84B Dec 30 06:07 ASN.mmdb.sha256sum
--rw-r--r--  1 runner  staff   7.3M Dec 30 06:07 Country.mmdb
--rw-r--r--  1 runner  staff    79B Dec 30 06:07 Country.mmdb.sha256sum
--rw-r--r--  1 runner  staff   4.2M Dec 30 06:07 GeoSite.dat
--rw-r--r--  1 runner  staff    78B Dec 30 06:07 GeoSite.dat.sha256sum
+-rw-r--r--  1 runner  staff   8.7M Dec 30 10:11 ASN.mmdb
+-rw-r--r--  1 runner  staff    84B Dec 30 10:11 ASN.mmdb.sha256sum
+-rw-r--r--  1 runner  staff   7.3M Dec 30 10:11 Country.mmdb
+-rw-r--r--  1 runner  staff    79B Dec 30 10:11 Country.mmdb.sha256sum
+-rw-r--r--  1 runner  staff   4.2M Dec 30 10:11 GeoSite.dat
+-rw-r--r--  1 runner  staff    78B Dec 30 10:11 GeoSite.dat.sha256sum
 397f7c0549849a70463779c0710aa17c098ab705d98d0231f97e4cf4127a88c8  ASN.mmdb
 fded1433834a974a398e7c8f2841246df152badbbb69264e4c14b24b98a63a66  Country.mmdb
 bec00d6af03846c07318a7c362887d69d08530c4ea14979049138381d24c8ece  GeoSite.dat
 ```
 ## 验包
 ```
-(未验包)
+IPA bytes=53637346
+✅ IPA 可解压
+✅ Payload/FlClash.app 唯一
+主 App Bundle ID：com.lalve.livecontainer（期望 com.lalve.livecontainer）
+扩展 Bundle ID：com.lalve.livecontainer.tunnel（期望 com.lalve.livecontainer.tunnel）
+NSExtensionPointIdentifier：com.apple.networkextension.packet-tunnel
+✅ appex 在包内
+✅ Flutter App.framework 在包内
+✅ geo Country.mmdb（7663924 字节）
+✅ geo GeoSite.dat（4403753 字节）
+✅ geo ASN.mmdb（9094343 字节）
+Mach-O 文件数：6
+✅ 全部 Mach-O 有执行位
+✅ 无 _CodeSignature 残留
+✅ CFBundleDisplayName=FlClash
+✅ 主 App CFBundleExecutable=Runner
+✅ 主 App MinimumOSVersion=17.0
+版本: 主 App 0.9.7 (2026110401) / 扩展 0.9.7 (2026110401)
+✅ 双端版本号一致
+✅ 双端 build 号一致
+CFBundleLocalizations: Array {
+    en
+    es
+    fr
+    ja
+    ko
+    ru
+    zh
+}
+✅ 本地化 en
+✅ 本地化 zh
+✅ 本地化 ja
+✅ 文档类型 com.lalve.flclash.config
+✅ 扩展 MinimumOSVersion=17.0
+✅ NSCameraUsageDescription
+✅ NSPhotoLibraryUsageDescription
+✅ NSLocalNetworkUsageDescription
+✅ NSLocationWhenInUseUsageDescription
+CFBundleURLTypes: Array {
+    Dict {
+        CFBundleTypeRole = Editor
+        CFBundleURLName = com.lalve.livecontainer
+        CFBundleURLSchemes = Array {
+            clash
+            clashmeta
+            flclash
+        }
+    }
+}
+✅ URL scheme clash
+✅ URL scheme clashmeta
+✅ URL scheme flclash
+CFBundleIconFiles: Array {
+    AppIcon60x60
+}
+✅ AppIcon 已编入 Assets.car
+✅ _concord_start
+Archive:  /Users/runner/work/flclash-ios/flclash-ios/FlClash-iOS-unsigned.ipa
+  Length      Date    Time    Name
+---------  ---------- -----   ----
+        0  12-30-2026 10:18   Payload/
+        0  12-30-2026 10:18   Payload/FlClash.app/
+        0  12-30-2026 10:15   Payload/FlClash.app/file_picker_darwin_file_picker_darwin.bundle/
+      325  12-30-2026 10:15   Payload/FlClash.app/file_picker_darwin_file_picker_darwin.bundle/PrivacyInfo.xcprivacy
+      723  12-30-2026 10:15   Payload/FlClash.app/file_picker_darwin_file_picker_darwin.bundle/Info.plist
+        0  12-30-2026 10:18   Payload/FlClash.app/Metadata.appintents/
+       50  12-30-2026 10:18   Payload/FlClash.app/Metadata.appintents/version.json
+        0  12-30-2026 10:18   Payload/FlClash.app/Metadata.appintents/nlu/
+     2371  12-30-2026 10:18   Payload/FlClash.app/Metadata.appintents/nlu/nlu.lzfse
+        1  12-30-2026 10:18   Payload/FlClash.app/Metadata.appintents/nlu/02bbe282f635f9ff0e86498b3ab70e50.version
+     1993  12-30-2026 10:18   Payload/FlClash.app/Metadata.appintents/root.ssu.yaml
+     4283  12-30-2026 10:18   Payload/FlClash.app/Metadata.appintents/extract.actionsdata
+        0  12-30-2026 10:18   Payload/FlClash.app/PlugIns/
+        0  12-30-2026 10:12   Payload/FlClash.app/PlugIns/FlClashTunnel.appex/
+  9094343  12-30-2026 10:12   Payload/FlClash.app/PlugIns/FlClashTunnel.appex/ASN.mmdb
+  4403753  12-30-2026 10:12   Payload/FlClash.app/PlugIns/FlClashTunnel.appex/GeoSite.dat
+ 60529632  12-30-2026 10:12   Payload/FlClash.app/PlugIns/FlClashTunnel.appex/FlClashTunnel
+  7663924  12-30-2026 10:12   Payload/FlClash.app/PlugIns/FlClashTunnel.appex/Country.mmdb
+     1783  12-30-2026 10:18   Payload/FlClash.app/PlugIns/FlClashTunnel.appex/Info.plist
+     6643  12-30-2026 10:17   Payload/FlClash.app/AppIcon60x60@2x.png
+  1391200  12-30-2026 10:18   Payload/FlClash.app/Runner
+        0  12-30-2026 10:18   Payload/FlClash.app/Base.lproj/
+        0  12-30-2026 10:18   Payload/FlClash.app/Base.lproj/nlu.appintents/
+      420  12-30-2026 10:18   Payload/FlClash.app/Base.lproj/nlu.appintents/nlu.lzfse
+        1  12-30-2026 10:18   Payload/FlClash.app/Base.lproj/nlu.appintents/070b762a04e90821ae77687be1b5ac04.version
+        0  12-30-2026 10:17   Payload/FlClash.app/Base.lproj/Main.storyboardc/
+      951  12-30-2026 10:17   Payload/FlClash.app/Base.lproj/Main.storyboardc/UIViewController-BYZ-38-t0r.nib
+     1835  12-30-2026 10:17   Payload/FlClash.app/Base.lproj/Main.storyboardc/BYZ-38-t0r-view-8bC-Xf-vdC.nib
+      258  12-30-2026 10:17   Payload/FlClash.app/Base.lproj/Main.storyboardc/Info.plist
+        0  12-30-2026 10:17   Payload/FlClash.app/Base.lproj/LaunchScreen.storyboardc/
+     2281  12-30-2026 10:17   Payload/FlClash.app/Base.lproj/LaunchScreen.storyboardc/01J-lp-oVM-view-Ze5-6b-2t3.nib
+      924  12-30-2026 10:17   Payload/FlClash.app/Base.lproj/LaunchScreen.storyboardc/UIViewController-01J-lp-oVM.nib
+      258  12-30-2026 10:17   Payload/FlClash.app/Base.lproj/LaunchScreen.storyboardc/Info.plist
+        0  12-30-2026 10:15   Payload/FlClash.app/shared_preferences_foundation_shared_preferences_foundation.bundle/
+      598  12-30-2026 10:15   Payload/FlClash.app/shared_preferences_foundation_shared_preferences_foundation.bundle/PrivacyInfo.xcprivacy
+      767  12-30-2026 10:15   Payload/FlClash.app/shared_preferences_foundation_shared_preferences_foundation.bundle/Info.plist
+   315679  12-30-2026 10:17   Payload/FlClash.app/Assets.car
+验包结论：success
 ```
 ## core 日志尾部（最后 80 行）
 ```
-   Compiling smoltcp v0.14.0
-   Compiling toml v1.2.0+spec-1.1.0
-   Compiling typed-builder v0.21.2
-   Compiling reed-solomon-erasure v6.0.0
-   Compiling prefix-trie v0.10.2
    Compiling ip_network_table v0.2.0
-   Compiling stun_codec v0.4.0
+   Compiling typed-builder v0.21.2
+   Compiling smoltcp v0.14.0
    Compiling zerocopy v0.7.35
+   Compiling toml v1.2.0+spec-1.1.0
+   Compiling reed-solomon-erasure v6.0.0
+   Compiling stun_codec v0.4.0
+   Compiling prefix-trie v0.10.2
    Compiling dynosaur v0.3.1
    Compiling shadowsocks-crypto v0.8.0
    Compiling rcgen v0.14.10
-   Compiling guarden v0.3.0
    Compiling hickory-proto v0.25.2
+   Compiling guarden v0.3.0
    Compiling async-ringbuf v0.3.10
    Compiling ssh-key v0.7.0-rc.11
    Compiling rand v0.8.8
@@ -174,9 +271,9 @@ bec00d6af03846c07318a7c362887d69d08530c4ea14979049138381d24c8ece  GeoSite.dat
    Compiling trait-variant v0.1.3
    Compiling bitfield-struct v0.12.1
    Compiling spin v0.12.3
-   Compiling easytier-core v2.7.0 (https://github.com/EasyTier/EasyTier?rev=2abb1676b475947e46c527b57acc5f296cb48482#2abb1676)
-   Compiling gotatun v0.10.2 (/private/tmp/concord/vendor/gotatun)
    Compiling shadowsocks v1.25.0 (/private/tmp/concord/vendor/shadowsocks)
+   Compiling gotatun v0.10.2 (/private/tmp/concord/vendor/gotatun)
+   Compiling easytier-core v2.7.0 (https://github.com/EasyTier/EasyTier?rev=2abb1676b475947e46c527b57acc5f296cb48482#2abb1676)
    Compiling russh v0.65.1
    Compiling concord-transport v0.1.1 (/private/tmp/concord/crates/transport)
    Compiling concord-net v0.1.1 (/private/tmp/concord/crates/net)
@@ -217,7 +314,7 @@ warning: concord-tsnet@0.1.1: once that is fixed, `touch crates/tsnet/build.rs`
    Compiling concord-controller v0.1.1 (/private/tmp/concord/crates/controller)
    Compiling concord-embed v0.1.1 (/private/tmp/concord/crates/embed)
    Compiling concord-ios v0.1.1 (/private/tmp/concord/bins/ios)
-    Finished `release` profile [optimized] target(s) in 16m 47s
+    Finished `release` profile [optimized] target(s) in 16m 55s
 ```
 ## core error 摘录
 ```
@@ -257,13 +354,13 @@ SwiftMergeGeneratedHeaders /Users/runner/work/flclash-ios/flclash-ios/app-ios/bu
     cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
     builtin-swiftHeaderTool -arch arm64 /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel-Swift.h -o /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/DerivedSources/FlClashTunnel-Swift.h
 
-Copy /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.swiftmodule/arm64-apple-ios.swiftdoc /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.swiftdoc (in target 'FlClashTunnel' from project 'FlClashTunnel')
-    cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
-    builtin-copy -exclude .DS_Store -exclude CVS -exclude .svn -exclude .git -exclude .hg -resolve-src-symlinks -rename /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.swiftdoc /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.swiftmodule/arm64-apple-ios.swiftdoc
-
 Copy /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.swiftmodule/arm64-apple-ios.swiftmodule /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.swiftmodule (in target 'FlClashTunnel' from project 'FlClashTunnel')
     cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
     builtin-copy -exclude .DS_Store -exclude CVS -exclude .svn -exclude .git -exclude .hg -resolve-src-symlinks -rename /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.swiftmodule /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.swiftmodule/arm64-apple-ios.swiftmodule
+
+Copy /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.swiftmodule/arm64-apple-ios.swiftdoc /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.swiftdoc (in target 'FlClashTunnel' from project 'FlClashTunnel')
+    cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
+    builtin-copy -exclude .DS_Store -exclude CVS -exclude .svn -exclude .git -exclude .hg -resolve-src-symlinks -rename /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.swiftdoc /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.swiftmodule/arm64-apple-ios.swiftdoc
 
 Copy /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.swiftmodule/arm64-apple-ios.abi.json /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.abi.json (in target 'FlClashTunnel' from project 'FlClashTunnel')
     cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
@@ -277,21 +374,21 @@ Ld /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build
     cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
     /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -Xlinker -reproducible -target arm64-apple-ios17.0 -isysroot /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk -Os -L/Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/EagerLinkingTBDs/Release-iphoneos -L/Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos -L/Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel -F/Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/EagerLinkingTBDs/Release-iphoneos -F/Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos -F. -filelist /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.LinkFileList -Xlinker -rpath -Xlinker @executable_path/Frameworks -Xlinker -rpath -Xlinker @executable_path/../../Frameworks -dead_strip -Xlinker -object_path_lto -Xlinker /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel_lto.o -Xlinker -dependency_info -Xlinker /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel_dependency_info.dat -e _NSExtensionMain -fapplication-extension -fobjc-link-runtime -L/Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos -L/usr/lib/swift -Xlinker -add_ast_path -Xlinker /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.swiftmodule -framework NetworkExtension -lconcord_ios -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CFNetwork -framework Network -lc++ -lresolv -lz -lsqlite3 -o /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex/FlClashTunnel
 
+ExtractAppIntentsMetadata (in target 'FlClashTunnel' from project 'FlClashTunnel')
+    cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
+    /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor --toolchain-dir /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain --module-name FlClashTunnel --sdk-root /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk --xcode-version 16F6 --platform-family iOS --deployment-target 17.0 --bundle-identifier com.lalve.livecontainer.tunnel --output /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex --target-triple arm64-apple-ios17.0 --binary-file /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex/FlClashTunnel --dependency-file /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel_dependency_info.dat --stringsdata-file /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/ExtractedAppShortcutsMetadata.stringsdata --source-file-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.SwiftFileList --metadata-file-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/FlClashTunnel.DependencyMetadataFileList --static-metadata-file-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/FlClashTunnel.DependencyStaticMetadataFileList --swift-const-vals-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.SwiftConstValuesFileList --compile-time-extraction --deployment-aware-processing --validate-assistant-intents --no-app-shortcuts-localization
+2026-12-30 10:12:48.267 appintentsmetadataprocessor[41558:97938] Starting appintentsmetadataprocessor export
+2026-12-30 10:12:48.275 appintentsmetadataprocessor[41558:97938] warning: Metadata extraction skipped. No AppIntents.framework dependency found.
+
 GenerateDSYMFile /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex.dSYM /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex/FlClashTunnel (in target 'FlClashTunnel' from project 'FlClashTunnel')
     cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
     /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/dsymutil /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex/FlClashTunnel -o /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex.dSYM
 
-ExtractAppIntentsMetadata (in target 'FlClashTunnel' from project 'FlClashTunnel')
-    cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
-    /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor --toolchain-dir /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain --module-name FlClashTunnel --sdk-root /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk --xcode-version 16F6 --platform-family iOS --deployment-target 17.0 --bundle-identifier com.lalve.livecontainer.tunnel --output /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex --target-triple arm64-apple-ios17.0 --binary-file /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex/FlClashTunnel --dependency-file /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel_dependency_info.dat --stringsdata-file /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/ExtractedAppShortcutsMetadata.stringsdata --source-file-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.SwiftFileList --metadata-file-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/FlClashTunnel.DependencyMetadataFileList --static-metadata-file-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/FlClashTunnel.DependencyStaticMetadataFileList --swift-const-vals-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/Objects-normal/arm64/FlClashTunnel.SwiftConstValuesFileList --compile-time-extraction --deployment-aware-processing --validate-assistant-intents --no-app-shortcuts-localization
-2026-12-30 06:08:29.550 appintentsmetadataprocessor[40737:96694] Starting appintentsmetadataprocessor export
-2026-12-30 06:08:29.563 appintentsmetadataprocessor[40737:96694] warning: Metadata extraction skipped. No AppIntents.framework dependency found.
-
 AppIntentsSSUTraining (in target 'FlClashTunnel' from project 'FlClashTunnel')
     cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
     /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsnltrainingprocessor --infoplist-path /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex/Info.plist --temp-dir-path /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/ssu --bundle-id com.lalve.livecontainer.tunnel --product-path /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex --extracted-metadata-path /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex/Metadata.appintents --metadata-file-list /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Intermediates.noindex/FlClashTunnel.build/Release-iphoneos/FlClashTunnel.build/FlClashTunnel.DependencyMetadataFileList --archive-ssu-assets
-2026-12-30 06:08:29.609 appintentsnltrainingprocessor[40743:96704] Parsing options for appintentsnltrainingprocessor
-2026-12-30 06:08:29.611 appintentsnltrainingprocessor[40743:96704] No AppShortcuts found - Skipping.
+2026-12-30 10:12:48.315 appintentsnltrainingprocessor[41560:97940] Parsing options for appintentsnltrainingprocessor
+2026-12-30 10:12:48.316 appintentsnltrainingprocessor[41560:97940] No AppShortcuts found - Skipping.
 
 RegisterExecutionPolicyException /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex (in target 'FlClashTunnel' from project 'FlClashTunnel')
     cd /Users/runner/work/flclash-ios/flclash-ios/app-ios/build-tunnel
@@ -422,7 +519,7 @@ Analyzing 2 items...
    info • Use the null-aware marker '?' rather than a null check via an 'if'. Try using '?' • lib/core/ios_backend.dart:1231:7 • use_null_aware_elements
    info • 'package:flutter/material.dart' is deprecated and shouldn't be used. Use package:material_ui/material_ui.dart instead. This feature was deprecated after v3.47.0-0.0.pre. Try replacing the use of the deprecated member with the replacement • lib/views/ios_access.dart:3:1 • deprecated_member_use
 
-3 issues found. (ran in 12.5s)
+3 issues found. (ran in 12.9s)
 ```
 ## analyze error 摘录
 ```
@@ -437,57 +534,57 @@ Building com.lalve.livecontainer for device (ios-release)...
 ```
 ## flutter-build 日志尾部（最后 80 行）
 ```
+    export _WRAPPER_RESOURCES_DIR_SHALLOW_BUNDLE_NO\=/Resources
+    export __DIAGNOSE_DEPRECATED_ARCHS\=YES
+    export __IS_NOT_MACOS\=YES
+    export __IS_NOT_MACOS_macosx\=NO
     export __IS_NOT_SIMULATOR\=YES
     export __IS_NOT_SIMULATOR_simulator\=NO
     export arch\=undefined_arch
     export variant\=normal
     /bin/sh -c /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Script-3B06AD1E1E4923F5004D2608.sh
 
-GenerateDSYMFile /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app.dSYM /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Runner (in target 'Runner' from project 'Runner')
-    cd /tmp/flclash/ios
-    /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/dsymutil /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Runner -o /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app.dSYM
-
-ExtractAppIntentsMetadata (in target 'Runner' from project 'Runner')
-    cd /tmp/flclash/ios
-    /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor --toolchain-dir /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain --module-name Runner --sdk-root /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk --xcode-version 16F6 --platform-family iOS --deployment-target 17.0 --bundle-identifier com.lalve.livecontainer --output /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app --target-triple arm64-apple-ios17.0 --binary-file /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Runner --dependency-file /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Objects-normal/arm64/Runner_dependency_info.dat --stringsdata-file /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Objects-normal/arm64/ExtractedAppShortcutsMetadata.stringsdata --source-file-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Objects-normal/arm64/Runner.SwiftFileList --metadata-file-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Runner.DependencyMetadataFileList --static-metadata-file-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Runner.DependencyStaticMetadataFileList --swift-const-vals-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Objects-normal/arm64/Runner.SwiftConstValuesFileList --compile-time-extraction --deployment-aware-processing --validate-assistant-intents --no-app-shortcuts-localization
-2026-12-30 06:12:41.009 appintentsmetadataprocessor[51521:125780] Starting appintentsmetadataprocessor export
-2026-12-30 06:12:41.109 appintentsmetadataprocessor[51521:125780] Writing Metadata.appintents
-2026-12-30 06:12:41.110 appintentsmetadataprocessor[51521:125780] Metadata root: /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents
-
 CopySwiftLibs /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app (in target 'Runner' from project 'Runner')
     cd /tmp/flclash/ios
     builtin-swiftStdLibTool --copy --verbose --scan-executable /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Runner --scan-folder /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Frameworks --scan-folder /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/PlugIns --scan-folder /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/SystemExtensions --scan-folder /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Extensions --platform iphoneos --toolchain /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain --destination /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Frameworks --strip-bitcode --strip-bitcode-tool /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/bitcode_strip --emit-dependency-info /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/SwiftStdLibToolInputDependencies.dep --filter-for-swift-os
 Ignoring --strip-bitcode because --sign was not passed
 
+ExtractAppIntentsMetadata (in target 'Runner' from project 'Runner')
+    cd /tmp/flclash/ios
+    /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor --toolchain-dir /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain --module-name Runner --sdk-root /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk --xcode-version 16F6 --platform-family iOS --deployment-target 17.0 --bundle-identifier com.lalve.livecontainer --output /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app --target-triple arm64-apple-ios17.0 --binary-file /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Runner --dependency-file /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Objects-normal/arm64/Runner_dependency_info.dat --stringsdata-file /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Objects-normal/arm64/ExtractedAppShortcutsMetadata.stringsdata --source-file-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Objects-normal/arm64/Runner.SwiftFileList --metadata-file-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Runner.DependencyMetadataFileList --static-metadata-file-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Runner.DependencyStaticMetadataFileList --swift-const-vals-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Objects-normal/arm64/Runner.SwiftConstValuesFileList --compile-time-extraction --deployment-aware-processing --validate-assistant-intents --no-app-shortcuts-localization
+2026-12-30 10:18:02.541 appintentsmetadataprocessor[54357:131364] Starting appintentsmetadataprocessor export
+2026-12-30 10:18:02.626 appintentsmetadataprocessor[54357:131364] Writing Metadata.appintents
+2026-12-30 10:18:02.626 appintentsmetadataprocessor[54357:131364] Metadata root: /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents
+
 AppIntentsSSUTraining (in target 'Runner' from project 'Runner')
     cd /tmp/flclash/ios
     /Applications/Xcode_16.4.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsnltrainingprocessor --infoplist-path /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Info.plist --temp-dir-path /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/ssu --bundle-id com.lalve.livecontainer --product-path /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app --extracted-metadata-path /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents --metadata-file-list /tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/Runner.DependencyMetadataFileList --archive-ssu-assets
-2026-12-30 06:12:41.165 appintentsnltrainingprocessor[51522:125785] Parsing options for appintentsnltrainingprocessor
-2026-12-30 06:12:41.167 appintentsnltrainingprocessor[51522:125785] Starting AppIntents SSU YAML Generation
-2026-12-30 06:12:41.172 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Training '开启或关闭 ${+applicationName}|切换 ${+applicationName}' for en
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Training '开启或关闭 ${+applicationName}|切换 ${+applicationName}' for Base
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Training '开启 ${+applicationName}|打开 ${+applicationName} 代理' for en
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Training '开启 ${+applicationName}|打开 ${+applicationName} 代理' for Base
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Training '关闭 ${+applicationName}|停止 ${+applicationName} 代理' for en
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Training '关闭 ${+applicationName}|停止 ${+applicationName} 代理' for Base
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Training Negative Phrases '' for en
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Training Negative Phrases '' for Base
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Application name 'FlClash' for en
-2026-12-30 06:12:41.182 appintentsnltrainingprocessor[51522:125785] Application name 'FlClash' for Base
-2026-12-30 06:12:41.198 appintentsnltrainingprocessor[51522:125785] Generated AppIntents SSU YAML files in file:///tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/ssu/
-2026-12-30 06:12:41.198 appintentsnltrainingprocessor[51522:125785] Copied AppIntents SSU YAML files to file:///tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents/
+2026-12-30 10:18:02.689 appintentsnltrainingprocessor[54360:131373] Parsing options for appintentsnltrainingprocessor
+2026-12-30 10:18:02.692 appintentsnltrainingprocessor[54360:131373] Starting AppIntents SSU YAML Generation
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Training '开启或关闭 ${+applicationName}|切换 ${+applicationName}' for Base
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Training '开启或关闭 ${+applicationName}|切换 ${+applicationName}' for en
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Training '开启 ${+applicationName}|打开 ${+applicationName} 代理' for Base
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Training '开启 ${+applicationName}|打开 ${+applicationName} 代理' for en
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Training '关闭 ${+applicationName}|停止 ${+applicationName} 代理' for Base
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Training '关闭 ${+applicationName}|停止 ${+applicationName} 代理' for en
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Training Negative Phrases '' for Base
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Training Negative Phrases '' for en
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Application name 'FlClash' for Base
+2026-12-30 10:18:02.707 appintentsnltrainingprocessor[54360:131373] Application name 'FlClash' for en
+2026-12-30 10:18:02.723 appintentsnltrainingprocessor[54360:131373] Generated AppIntents SSU YAML files in file:///tmp/flclash-derived/Build/Intermediates.noindex/Runner.build/Release-iphoneos/Runner.build/ssu/
+2026-12-30 10:18:02.724 appintentsnltrainingprocessor[54360:131373] Copied AppIntents SSU YAML files to file:///tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents/
 Archiving all locales.
-[------------------------------------------------------------] 0% archiving en[🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢------------------------------] 50% archived en[🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢------------------------------] 50% archiving Base[🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢] 100% archived Base[🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢] 100% archived 2 locales/tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents/nlu
-/tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents/nlu/02bbe282f635f9ff0e86498b3ab70e50.version
-/tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Base.lproj/nlu.appintents
+[------------------------------------------------------------] 0% archiving Base[🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢------------------------------] 50% archived Base[🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢------------------------------] 50% archiving en[🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢] 100% archived en[🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢🁢] 100% archived 2 locales/tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Base.lproj/nlu.appintents
 /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Base.lproj/nlu.appintents/070b762a04e90821ae77687be1b5ac04.version
+/tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents/nlu
+/tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app/Metadata.appintents/nlu/02bbe282f635f9ff0e86498b3ab70e50.version
 
 
 RegisterExecutionPolicyException /tmp/flclash-derived/Build/Products/Release-iphoneos/Runner.app (in target 'Runner' from project 'Runner')
@@ -520,11 +617,11 @@ note: Disabling previews because SWIFT_VERSION is set and SWIFT_OPTIMIZATION_LEV
 ```
 ## flutter-build error 摘录
 ```
-2026-12-30 06:12:41.172 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
-2026-12-30 06:12:41.173 appintentsnltrainingprocessor[51522:125785] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
+2026-12-30 10:18:02.698 appintentsnltrainingprocessor[54360:131373] error: Unable to parse extract.actionsdata
 ```
