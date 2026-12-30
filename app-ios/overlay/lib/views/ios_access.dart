@@ -8,11 +8,14 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// iOS replacement for the Android per-app access page, built with the
-/// same widgets as upstream access.dart (Scaffold, ListItem.checkbox
-/// rows at 72 extent, FloatingFootBar status bar) so the buttons are
-/// identical to the official page. iOS cannot exclude individual apps
-/// without MDM: checking an app writes its domains to excludedDomains
-/// (forced DIRECT). Routes/DNS/MTU/kill-switch below are retained.
+/// same widgets as upstream access.dart (Scaffold with AppBar search
+/// and select-all action, ListItem.checkbox rows at 72 extent,
+/// FloatingFootBar status bar) so the buttons are identical to the
+/// official page. iOS cannot exclude individual apps without MDM:
+/// checking an app writes its domains to excludedDomains (forced
+/// DIRECT). The master switch keeps the selection stored but sends
+/// no excluded domains to the tunnel while off. Routes/DNS/MTU/
+/// kill-switch below are retained.
 class IosAccessView extends StatefulWidget {
   const IosAccessView({super.key});
   @override
@@ -25,7 +28,10 @@ class _IosAccessViewState extends State<IosAccessView> {
   String _dnsMode = 'fake-ip';
   int _mtu = 1400;
   bool _killSwitch = true;
+  bool _enabled = true;
+  bool _touched = false;
   bool _loaded = false;
+  String _query = '';
 
   @override
   void initState() { super.initState(); unawaited(_load()); }
@@ -35,14 +41,34 @@ class _IosAccessViewState extends State<IosAccessView> {
     if (!mounted) return;
     final dnsMode = prefs.getString(IosTunnelSettings.dnsModeKey);
     final mtu = prefs.getInt(IosTunnelSettings.mtuKey);
+    var domains = prefs.getString(IosTunnelSettings.excludedDomainsKey) ?? '';
+    final touched = prefs.getBool(IosTunnelSettings.accessTouchedKey) ?? false;
+    // Migration: an earlier build pre-checked every preset app. A
+    // stored set exactly equal to the full preset with no recorded
+    // user interaction is that preset, not a choice — clear it once.
+    // Any real interaction (toggle, select-all, manual edit) sets
+    // the marker, so a deliberate select-all survives.
+    final stored = domains
+        .split('\n').map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty).toSet();
+    final preset = {for (final app in _apps) ...app.$2};
+    var migrated = false;
+    if (!touched && stored.length == preset.length &&
+        stored.containsAll(preset)) {
+      domains = '';
+      migrated = true;
+    }
     setState(() {
       _routes = prefs.getString(IosTunnelSettings.excludedRoutesKey) ?? '';
-      _domains = prefs.getString(IosTunnelSettings.excludedDomainsKey) ?? '';
+      _domains = domains;
       _dnsMode = const {'fake-ip','redir-host','off'}.contains(dnsMode) ? dnsMode! : 'fake-ip';
       _mtu = const {1280,1400,1500}.contains(mtu) ? mtu! : 1400;
       _killSwitch = prefs.getBool(IosTunnelSettings.killSwitchKey) ?? true;
+      _enabled = prefs.getBool(IosTunnelSettings.accessEnabledKey) ?? true;
+      _touched = touched || migrated;
       _loaded = true;
     });
+    if (migrated) unawaited(_persist());
   }
 
   Future<void> _persist() async {
@@ -52,6 +78,8 @@ class _IosAccessViewState extends State<IosAccessView> {
     await prefs.setString(IosTunnelSettings.dnsModeKey, _dnsMode);
     await prefs.setInt(IosTunnelSettings.mtuKey, _mtu);
     await prefs.setBool(IosTunnelSettings.killSwitchKey, _killSwitch);
+    await prefs.setBool(IosTunnelSettings.accessEnabledKey, _enabled);
+    await prefs.setBool(IosTunnelSettings.accessTouchedKey, _touched);
   }
 
   bool _validRoute(String v) {
@@ -78,22 +106,25 @@ class _IosAccessViewState extends State<IosAccessView> {
     return null;
   }
 
-  static const _apps = <(String, List<String>)>[
-    ('微信', ['weixin.qq.com','wx.qq.com','wechat.com','qpic.cn']),
-    ('QQ', ['qq.com','qzone.qq.com','gtimg.cn']),
-    ('支付宝', ['alipay.com','alipayobjects.com','antgroup.com']),
-    ('淘宝', ['taobao.com','tmall.com','alicdn.com','tbcdn.cn']),
-    ('京东', ['jd.com','360buyimg.com','jdcloud.com']),
-    ('哔哩哔哩', ['bilibili.com','bilivideo.com','hdslb.com','biliapi.net']),
-    ('抖音', ['douyin.com','douyinvod.com','byteimg.com','snssdk.com']),
-    ('网易云音乐', ['music.163.com','music.126.net','netease.com']),
-    ('银行/支付', ['icbc.com.cn','ccb.com','abchina.com','boc.cn','bankcomm.com','cmbchina.com','unionpay.com']),
-    ('美团', ['meituan.com','meituan.net','dianping.com']),
-    ('拼多多', ['pinduoduo.com','yangkeduo.com','pddpic.com']),
-    ('小红书', ['xiaohongshu.com','xhscdn.com']),
-    ('微博', ['weibo.com','weibo.cn','sinaimg.cn']),
-    ('高德/百度地图', ['amap.com','autonavi.com','baidu.com','bdstatic.com']),
-    ('Apple 服务', ['apple.com','icloud.com','mzstatic.com']),
+  /// Preset apps: (name, domains, brand color). The avatar is the
+  /// brand color with the app's first character, replacing the
+  /// identical placeholder glyph every row used to show.
+  static const _apps = <(String, List<String>, int)>[
+    ('微信', ['weixin.qq.com','wx.qq.com','wechat.com','qpic.cn'], 0xFF07C160),
+    ('QQ', ['qq.com','qzone.qq.com','gtimg.cn'], 0xFF12B7F5),
+    ('支付宝', ['alipay.com','alipayobjects.com','antgroup.com'], 0xFF1677FF),
+    ('淘宝', ['taobao.com','tmall.com','alicdn.com','tbcdn.cn'], 0xFFFF5000),
+    ('京东', ['jd.com','360buyimg.com','jdcloud.com'], 0xFFE1251B),
+    ('哔哩哔哩', ['bilibili.com','bilivideo.com','hdslb.com','biliapi.net'], 0xFFFB7299),
+    ('抖音', ['douyin.com','douyinvod.com','byteimg.com','snssdk.com'], 0xFF161823),
+    ('网易云音乐', ['music.163.com','music.126.net','netease.com'], 0xFFEC4141),
+    ('银行/支付', ['icbc.com.cn','ccb.com','abchina.com','boc.cn','bankcomm.com','cmbchina.com','unionpay.com'], 0xFF8C6A3F),
+    ('美团', ['meituan.com','meituan.net','dianping.com'], 0xFFFFC300),
+    ('拼多多', ['pinduoduo.com','yangkeduo.com','pddpic.com'], 0xFFE02E24),
+    ('小红书', ['xiaohongshu.com','xhscdn.com'], 0xFFFF2442),
+    ('微博', ['weibo.com','weibo.cn','sinaimg.cn'], 0xFFE6162D),
+    ('高德/百度地图', ['amap.com','autonavi.com','baidu.com','bdstatic.com'], 0xFF2F7CF6),
+    ('Apple 服务', ['apple.com','icloud.com','mzstatic.com'], 0xFF555555),
   ];
 
   Set<String> get _domainSet => _domains
@@ -103,19 +134,87 @@ class _IosAccessViewState extends State<IosAccessView> {
   int get _selectedCount =>
       _apps.where((a) => a.$2.every(_domainSet.contains)).length;
 
+  List<(String, List<String>, int)> get _visibleApps {
+    final query = _query.trim().toLowerCase();
+    if (query.isEmpty) return _apps;
+    return [
+      for (final app in _apps)
+        if (app.$1.toLowerCase().contains(query) ||
+            app.$2.any((domain) => domain.contains(query)))
+          app,
+    ];
+  }
+
   void _toggleApp(List<String> domains, bool? on) {
     final set = _domainSet;
     if (on ?? false) { set.addAll(domains); } else { set.removeAll(domains); }
-    setState(() => _domains = set.join('\n'));
+    setState(() { _domains = set.join('\n'); _touched = true; });
     unawaited(_persist());
+  }
+
+  /// Official select-all semantics: acts on the visible (searched)
+  /// rows only, toggling between all-selected and none.
+  void _toggleSelectAll() {
+    final visible = _visibleApps;
+    if (visible.isEmpty) return;
+    final set = _domainSet;
+    final allSelected =
+        visible.every((app) => app.$2.every(set.contains));
+    for (final app in visible) {
+      if (allSelected) { set.removeAll(app.$2); } else { set.addAll(app.$2); }
+    }
+    setState(() { _domains = set.join('\n'); _touched = true; });
+    unawaited(_persist());
+  }
+
+  Widget _avatar(String name, int colorValue) {
+    final color = Color(colorValue);
+    final foreground = color.computeLuminance() > 0.55
+        ? const Color(0xFF1A1A1A)
+        : const Color(0xFFFFFFFF);
+    return Container(
+      width: 48,
+      height: 48,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Text(
+        name.substring(0, 1),
+        style: TextStyle(
+          color: foreground,
+          fontSize: 20,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = context.colorScheme;
+    final visible = _visibleApps;
+    final allVisibleSelected = visible.isNotEmpty &&
+        visible.every((app) => app.$2.every(_domainSet.contains));
+    final selectAllAction = _enabled
+        ? IconButtonData(
+            glyph: allVisibleSelected
+                ? AppGlyphs.deselect
+                : AppGlyphs.selectAll,
+            tooltip: allVisibleSelected ? '取消全选' : '全选',
+            onPressed: visible.isEmpty ? null : _toggleSelectAll,
+          )
+        : null;
     return Scaffold(
       title: '排除应用（iOS）',
       isLoading: !_loaded,
+      searchState: AppBarSearchState(
+        onSearch: (value) => setState(() => _query = value),
+      ),
+      searchActions: [?selectAllAction],
+      searchInBar: true,
+      iconActions: [?selectAllAction],
       body: FloatingFootBar(
         bar: Padding(
           padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 16, 6),
@@ -126,18 +225,30 @@ class _IosAccessViewState extends State<IosAccessView> {
                   color: colorScheme.onSurfaceVariant),
               Expanded(
                 child: Text(
-                  '勾选强制直连。iOS 无 MDM 不能真按应用排除，按域名 DIRECT 实现，个别流量可能仍走代理。下次开启隧道生效。',
+                  _enabled
+                      ? '勾选强制直连。iOS 无 MDM 不能真按应用排除，按域名 DIRECT 实现，个别流量可能仍走代理。下次开启隧道生效。'
+                      : '排除已关闭：勾选保留，但下次开启隧道不注入排除域名。',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: AppTextStyle.footnote.of(context)
                       .copyWith(color: colorScheme.onSurface),
                 ),
               ),
-              TonalChip(
-                label: '已选 $_selectedCount',
-                color: colorScheme.primary.opacity15,
-                foregroundColor: colorScheme.primary,
-              ),
+              if (_enabled)
+                TonalChip(
+                  label: '已选 $_selectedCount',
+                  color: colorScheme.primary.opacity15,
+                  foregroundColor: colorScheme.primary,
+                )
+              else
+                TonalButton(
+                  size: TonalButtonSize.compact,
+                  label: '开启',
+                  onPressed: () {
+                    setState(() { _enabled = true; _touched = true; });
+                    unawaited(_persist());
+                  },
+                ),
             ],
           ),
         ),
@@ -147,19 +258,39 @@ class _IosAccessViewState extends State<IosAccessView> {
             bottom: context.bottomInset,
           ),
           children: [
-            for (final (name, domains) in _apps)
+            ListItem.toggle(
+              title: const Text('启用排除'),
+              subtitle: const Text('关闭时勾选保留，不注入排除域名'),
+              value: _enabled,
+              onChanged: (v) {
+                setState(() { _enabled = v; _touched = true; });
+                unawaited(_persist());
+              },
+            ),
+            if (visible.isEmpty)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 24, 16, 24),
+                child: Text('没有匹配的应用'),
+              ),
+            for (final (name, domains, color) in visible)
               SizedBox(
                 height: 72,
-                child: ListItem.checkbox(
-                  leading: const GlyphIcon(AppGlyphs.appsList, size: 48),
-                  title: Text(name,
-                      style: const TextStyle(overflow: TextOverflow.ellipsis),
-                      maxLines: 1),
-                  subtitle: Text(domains.join('、'),
-                      style: const TextStyle(overflow: TextOverflow.ellipsis),
-                      maxLines: 1),
-                  value: domains.every(_domainSet.contains),
-                  onChanged: (v) => _toggleApp(domains, v),
+                child: IgnorePointer(
+                  ignoring: !_enabled,
+                  child: Opacity(
+                    opacity: _enabled ? 1 : 0.45,
+                    child: ListItem.checkbox(
+                      leading: _avatar(name, color),
+                      title: Text(name,
+                          style: const TextStyle(overflow: TextOverflow.ellipsis),
+                          maxLines: 1),
+                      subtitle: Text(domains.join('、'),
+                          style: const TextStyle(overflow: TextOverflow.ellipsis),
+                          maxLines: 1),
+                      value: domains.every(_domainSet.contains),
+                      onChanged: (v) => _toggleApp(domains, v),
+                    ),
+                  ),
                 ),
               ),
             ListItem.toggle(
@@ -211,9 +342,12 @@ class _IosAccessViewState extends State<IosAccessView> {
               },
               onChanged: (v) {
                 if (v == null) return;
-                setState(() => _domains = v.split(',')
-                    .map((e) => e.trim().toLowerCase())
-                    .where((e) => e.isNotEmpty).join('\n'));
+                setState(() {
+                  _domains = v.split(',')
+                      .map((e) => e.trim().toLowerCase())
+                      .where((e) => e.isNotEmpty).join('\n');
+                  _touched = true;
+                });
                 unawaited(_persist());
               },
             ),

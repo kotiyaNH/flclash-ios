@@ -70,6 +70,8 @@ class IosTunnelSettings {
   static const excludedDomainsKey = 'ios.excludedDomains';
   static const mtuKey = 'ios.mtu';
   static const killSwitchKey = 'ios.killSwitch';
+  static const accessEnabledKey = 'ios.accessEnabled';
+  static const accessTouchedKey = 'ios.accessTouched';
 
   static Future<Map<String, Object?>> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -81,7 +83,11 @@ class IosTunnelSettings {
     return {
       'dnsMode': prefs.getString(dnsModeKey) ?? 'fake-ip',
       'excludedRoutes': lines(excludedRoutesKey),
-      'excludedDomains': lines(excludedDomainsKey),
+      // Exclusion page master switch: off keeps the checked apps
+      // stored but sends no excluded domains to the tunnel.
+      'excludedDomains': (prefs.getBool(accessEnabledKey) ?? true)
+          ? lines(excludedDomainsKey)
+          : const <String>[],
       'mtu': prefs.getInt(mtuKey) ?? 1400,
       // Kill switch (NE includeAllNetworks), default on. AppDelegate
       // suppresses it for a start that also carries excludedRoutes,
@@ -100,6 +106,12 @@ class _IosCoreApi implements CoreApi {
   String _mode = 'rule';
   bool _modePatched = false;
   bool _running = false;
+  // Last status snapshot facts testDelay/probes gate on without a
+  // per-probe status round trip: configLevel 0 means the extension
+  // fell back to an empty config (profile never took effect), and
+  // lastError carries why. Refreshed by every engineStatus() poll.
+  int? _configLevel;
+  String? _statusError;
   int _seq = 0;
   String _home = '';
 
@@ -259,11 +271,55 @@ class _IosCoreApi implements CoreApi {
     final status = await _cmdOrNull('status');
     final running = status?['running'] == true;
     _running = running;
+    _configLevel = status?['configLevel'] is num
+        ? _int(status?['configLevel'])
+        : null;
+    final lastError = status?['lastError'];
+    _statusError = lastError is String && lastError.isNotEmpty
+        ? lastError
+        : null;
+    // configLevel 0 = fallback empty config: the tunnel is up but
+    // the profile never took effect. Reporting plain running hid
+    // that behind dead delay/probe/traffic readings; report failed
+    // with the extension's error as a fault instead.
+    if (running && _configLevel == 0) {
+      return EngineStatus(
+        state: EngineState.failed,
+        kind: 'config_fallback',
+        faults: [
+          ServiceFault(
+            service: FaultService.tun,
+            reason: FaultReason.other,
+            message: _statusError ?? '配置未生效，隧道以空配置保活',
+          ),
+        ],
+      );
+    }
     return EngineStatus(
       state: running
           ? EngineState.running
           : (_yaml.isEmpty ? EngineState.created : EngineState.configured),
     );
+  }
+
+  /// Gate for delay/probe calls, from the cached status snapshot
+  /// (no per-probe engineStatus round trip: a 32-node sweep used to
+  /// fire 32 status polls at the extension before testing).
+  void _requireEffectiveConfig(String action) {
+    if (!_running) {
+      throw CoreMethodException(
+        code: 'core_unavailable',
+        message: '隧道未运行，无法$action',
+      );
+    }
+    if (_configLevel == 0) {
+      throw CoreMethodException(
+        code: 'core_unavailable',
+        message:
+            '配置未生效（隧道以空配置保活），无法$action'
+            '${_statusError == null ? '' : '：$_statusError'}',
+      );
+    }
   }
 
   @override
@@ -1207,6 +1263,34 @@ class _IosCoreApi implements CoreApi {
     return null;
   }
 
+  // Delay probes share one semaphore: upstream sweeps fire up to 32
+  // testDelay calls at once, and 32 concurrent commands crush the
+  // extension (50 MiB, single command channel). Four at a time
+  // matches the extension's own group-test concurrency.
+  final Map<String, String> _delayErrors = {};
+  int _delayInFlight = 0;
+  final List<Completer<void>> _delayWaiters = [];
+
+  Future<void> _acquireDelaySlot() async {
+    if (_delayInFlight < 4) {
+      _delayInFlight++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _delayWaiters.add(waiter);
+    await waiter.future;
+  }
+
+  void _releaseDelaySlot() {
+    if (_delayWaiters.isNotEmpty) {
+      // Hand the slot straight to the next waiter; the in-flight
+      // count stays where it is.
+      _delayWaiters.removeAt(0).complete();
+    } else {
+      _delayInFlight--;
+    }
+  }
+
   @override
   Future<DelayResult> testDelay(
     String proxy, {
@@ -1214,39 +1298,50 @@ class _IosCoreApi implements CoreApi {
     int? timeout,
     Future<void>? abort,
   }) async {
-    await engineStatus();
-    if (!_running) {
-      // A fabricated -2 reads as "node unreachable"; the truth is
-      // the tunnel is off and nothing was tested.
-      throw const CoreMethodException(
-        code: 'core_unavailable',
-        message: '隧道未运行，无法测速',
-      );
-    }
+    // A fabricated -2 reads as "node unreachable"; the truth may be
+    // the tunnel is off or the config never took effect.
+    _requireEffectiveConfig('测速');
     final testUrl = (url == null || url.isEmpty)
         ? 'https://www.gstatic.com/generate_204'
         : url;
-    Map<String, Object?> map;
+    await _acquireDelaySlot();
     try {
-      map = await _cmd('delay', {
+      // No blind retry: a failed probe retried instantly doubles
+      // extension load and usually fails the same way; the error
+      // surfaces to the caller instead.
+      final map = await _cmd('delay', {
         'name': proxy,
         'url': testUrl,
         'timeout': timeout ?? 8000,
       }, const Duration(seconds: 35));
-    } catch (_) {
-      map = await _cmd('delay', {
-        'name': proxy,
-        'url': testUrl,
-        'timeout': timeout ?? 8000,
-      }, const Duration(seconds: 35));
+      final error = map['error'];
+      if (error is String && error.isNotEmpty) {
+        // Record why, per node: the -2 reading alone used to be
+        // indistinguishable from a dead node. Not thrown when a
+        // value came back — a core_unavailable throw cancels the
+        // whole upstream sweep, and one bad node must not do that.
+        _delayErrors[proxy] = error;
+      } else {
+        _delayErrors.remove(proxy);
+      }
+      if (map['value'] is! num) {
+        throw CoreMethodException(
+          code: 'delay_failed',
+          message: error is String && error.isNotEmpty
+              ? '测速失败（$proxy）：$error'
+              : '测速失败（$proxy）：扩展未返回延迟值',
+        );
+      }
+      final result = DelayResult(
+        name: proxy,
+        url: '${map['url'] ?? url ?? ''}',
+        value: _int(map['value']),
+      );
+      _seedDelay(result);
+      return result;
+    } finally {
+      _releaseDelaySlot();
     }
-    final result = DelayResult(
-      name: proxy,
-      url: '${map['url'] ?? url ?? ''}',
-      value: map['value'] is num ? _int(map['value']) : -2,
-    );
-    _seedDelay(result);
-    return result;
   }
 
   @override
@@ -1688,18 +1783,22 @@ class _IosCoreApi implements CoreApi {
       final map = onlyProxy
           ? await _cmdOrNull('traffic', {'onlyProxy': true})
           : await _cmdOrNull('traffic');
-      final TrafficSample sample;
-      if (map == null) {
-        // No fresh reply (tunnel off / extension silent): rates are
-        // zero and totals keep their last known value instead of
-        // snapping to zero, which read as a counter reset.
-        sample = TrafficSample(
-          up: 0,
-          down: 0,
-          totalUp: last?.totalUp ?? 0,
-          totalDown: last?.totalDown ?? 0,
+      // No sample (extension silent, or hasSample:false while the
+      // traffic.watch subscription has produced nothing): never
+      // fabricate a zero reading. Keep polling and retain the last
+      // real sample; before the first one, emit nothing rather
+      // than a fake all-zero feed. Throwing here would kill the
+      // upstream subscription on a transient gap.
+      if (map == null || map['hasSample'] == false) {
+        await Future<void>.delayed(
+          Duration(
+            milliseconds: (intervalMs ?? 1000).clamp(200, 60000).toInt(),
+          ),
         );
-      } else if (!onlyProxy || map['onlyProxy'] == true) {
+        continue;
+      }
+      final TrafficSample sample;
+      if (!onlyProxy || map['onlyProxy'] == true) {
         sample = TrafficSample(
           up: _int(map['up']),
           down: _int(map['down']),
@@ -2161,7 +2260,9 @@ class _IosCoreApi implements CoreApi {
   /// so a later take still sees the whole delta).
   Future<bool> _snapshotUsage() async {
     final map = await _cmdOrNull('traffic');
-    if (map == null) return false;
+    // hasSample:false totals are placeholder zeros, not a counter
+    // reset: snapshotting them would zero the bases and recount.
+    if (map == null || map['hasSample'] == false) return false;
     // Extension-forwarded per-dimension entries (core usage.take
     // shape) are authoritative when present.
     final rawEntries = map['entries'];
@@ -2380,7 +2481,7 @@ class _IosCoreApi implements CoreApi {
     // Snapshot first, then rebase; queued batches stay for ack.
     if (!_usageStopped) await _snapshotUsage();
     final map = await _cmdOrNull('traffic');
-    if (map != null && _usageQueue.isEmpty) {
+    if (map != null && map['hasSample'] != false && _usageQueue.isEmpty) {
       _usageBaseUp = _int(map['totalUp']);
       _usageBaseDown = _int(map['totalDown']);
       _usageSplitKnown = false;
@@ -2399,7 +2500,7 @@ class _IosCoreApi implements CoreApi {
       // First take after stopUsage starts recording again (upstream
       // contract): rebase to now so the stopped period is not counted.
       final map = await _cmdOrNull('traffic');
-      if (map != null) {
+      if (map != null && map['hasSample'] != false) {
         _usageBaseUp = _int(map['totalUp']);
         _usageBaseDown = _int(map['totalDown']);
         _usageBaseDirectUp = 0;
@@ -2792,14 +2893,33 @@ class _IosCoreApi implements CoreApi {
     String? reuse,
     required int timeout,
     Duration? guard,
-  }) async => OutboundIp(
-    url: urls.isEmpty ? '' : urls.first,
-    body: '',
-    delay: -1,
-    chains: const [],
-    error: 'iOS 暂不支持出口 IP 探测',
-    stamp: const RouteStampDto(epoch: 0, version: 0),
-  );
+  }) async {
+    _requireEffectiveConfig('出口 IP 探测');
+    final map = await _cmd('probeOutboundIp', {
+      'proxy': proxy,
+      'urls': urls,
+      'timeout': timeout,
+      'reuse': ?reuse,
+    }, guard ?? Duration(milliseconds: timeout + 15000));
+    // Core shape is OutboundIp.fromJson's, stamp flattened at the
+    // top level; fill the required fields defensively so a partial
+    // reply reads as a failed probe, not a cast crash.
+    return OutboundIp.fromJson({
+      'url': '${map['url'] ?? (urls.isEmpty ? '' : urls.first)}',
+      'body': '${map['body'] ?? ''}',
+      'delay': _int(map['delay']),
+      'chains': [
+        if (map['chains'] is List)
+          for (final chain in map['chains'] as List) '$chain',
+      ],
+      'error': map['error'] is String ? map['error'] : null,
+      'route': map['route'] is String ? map['route'] : null,
+      'reused': map['reused'] == true,
+      'epoch': _int(map['epoch']),
+      'version': _int(map['version']),
+      'running': map['running'] == true,
+    });
+  }
 
   @override
   Future<List<ServiceItem>> checkServices(
@@ -2807,7 +2927,40 @@ class _IosCoreApi implements CoreApi {
     List<String> names, {
     required int timeout,
     Duration? guard,
-  }) async => const [];
+  }) async {
+    _requireEffectiveConfig('服务检测');
+    final map = await _cmd('probeServices', {
+      'proxy': proxy,
+      'names': names,
+      'timeout': timeout,
+    }, guard ?? Duration(milliseconds: timeout + 15000));
+    final items = map['items'];
+    if (items is! List) {
+      throw const CoreMethodException(
+        code: 'core_unavailable',
+        message: '服务检测失败：扩展未返回 items',
+      );
+    }
+    return [
+      for (final item in items)
+        if (item is Map)
+          ServiceItem.fromJson({
+            'name': '${item['name'] ?? ''}',
+            'status': '${item['status'] ?? ''}',
+            'region': item['region'] is String ? item['region'] : null,
+            'ip': item['ip'] is String ? item['ip'] : null,
+            'delay': item['delay'] is num ? _int(item['delay']) : null,
+            'chains': [
+              if (item['chains'] is List)
+                for (final chain in item['chains'] as List) '$chain',
+            ],
+            'checkedAt': _int(item['checkedAt']),
+            'epoch': _int(item['epoch']),
+            'version': _int(item['version']),
+            'running': item['running'] == true,
+          }),
+    ];
+  }
 
   @override
   Future<JsonMap?> mitmCertificate() async => null;

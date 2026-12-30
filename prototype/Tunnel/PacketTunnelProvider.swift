@@ -1568,11 +1568,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let minimalParams: [String: Any] = [
             "credit": 4, "maxBatchMs": 1000, "maxBatchBytes": 16384,
         ]
-        // trafficProxy 不许最小参数重试：去掉 onlyProxy 订到的就是
-        // 未过滤总量，拿它当代理流量会把分流记反。订不上就如实
-        // 无样本（traffic onlyProxy 回 error、splitKnown=false）。
-        let attempts = (kind == .trafficProxy || kind == .events)
-            ? [params] : [params, minimalParams]
+        // 第二档：去攒批键（credit/maxBatchMs/maxBatchBytes 若被核心
+        // 拒绝，首订与最小参数档都会死在同一组键上），保留语义键
+        // intervalMs/onlyProxy。trafficProxy 不许最小参数重试：去掉
+        // onlyProxy 订到的就是未过滤总量，拿它当代理流量会把分流
+        // 记反；第二档保留 onlyProxy 故可试。events 同理只试带参版
+        // （第二档会丢 delays，订上也是空缓存冒充）。
+        let semanticParams: [String: Any] = kind == .trafficProxy
+            ? ["intervalMs": 1000, "onlyProxy": true]
+            : ["intervalMs": 1000]
+        let attempts: [[String: Any]]
+        switch kind {
+        case .traffic:
+            attempts = [params, semanticParams, minimalParams]
+        case .trafficProxy:
+            attempts = [params, semanticParams]
+        case .events:
+            attempts = [params]
+        default:
+            attempts = [params, minimalParams]
+        }
         var lastError: Error?
         for attemptParams in attempts {
             do {
@@ -2500,6 +2515,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     //                                                     无 path 校验当前生效 profile）
     //   {"cmd":"validateProxies","proxies":[…]}           {issues:[{index,message}]}（validate.proxies）
     //   {"cmd":"validateFilters","filters":[…]}           {issues:[{index,message}]}（validate.filters）
+    //   {"cmd":"probeOutboundIp","proxy":"…","urls":[…],"timeout":8000,"reuse":"…"?}
+    //                                                     出口 IP 探测原样转发 probe.outboundIp
+    //                                                     {url,body,delay,chains,error?,route?,reused,epoch,version}
+    //   {"cmd":"probeServices","proxy":"…","names":[…],"timeout":8000}
+    //                                                     服务解锁探测转发 probe.services {items:[…]}
     //   {"cmd":"delays","names":[…]?,"limit":512}          {delays:[{name,value,url?,time}],total,
     //                                                     subscribed}（events.watch delay 缓存）
     //   {"cmd":"delay","name":"…","url":"…","timeout":5000}
@@ -2642,6 +2662,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return Self.response(ok: true, result: delaysObject(request))
             case "delay":
                 return Self.response(ok: true, result: try await handleDelay(request))
+            case "probeOutboundIp", "probe.outboundIp", "outboundIp":
+                return Self.response(
+                    ok: true, result: try await probeOutboundIp(request))
+            case "probeServices", "probe.services", "checkServices":
+                return Self.response(
+                    ok: true, result: try await probeServices(request))
             case "settings":
                 return Self.response(ok: true, result: try await handleSettings(request))
             default:
@@ -2677,13 +2703,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if onlyProxy {
             guard let proxy else {
                 throw CommandError(
-                    "onlyProxy 流量样本未就绪（traffic.watch onlyProxy "
-                    + "订阅未建立或尚无样本），不回未过滤总量冒充代理流量")
+                    "onlyProxy 流量样本未就绪（subscribed=\(subscribed) "
+                    + "events=\(diag.events) unparsed=\(diag.unparsed)），"
+                    + "不回未过滤总量冒充代理流量")
             }
             var result = Self.zeroTraffic
             for (key, value) in proxy { result[key] = value }
             result["onlyProxy"] = true
             result["splitKnown"] = true
+            result["hasSample"] = true
             result["subscribed"] = subscribed
             result["events"] = diag.events
             result["unparsed"] = diag.unparsed
@@ -2710,10 +2738,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             splitKnown = true
         }
         result["splitKnown"] = splitKnown
+        // 无样本显式标记：四字段此时是占位零而非实测零，主 App 据
+        // hasSample=false 保留上一样本/不入账，不再造零读数。
+        result["hasSample"] = total != nil
         // 诊断随行：恒 0 时主 App/Flutter 可直接看到订阅与事件状态。
         result["subscribed"] = subscribed
         result["events"] = diag.events
         result["unparsed"] = diag.unparsed
+        result["failures"] = diag.failures
+        if let streamError = diag.lastError {
+            result["streamError"] = streamError
+        }
         return result
     }
 
@@ -2804,6 +2839,58 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return ["result": raw]
         }
         return [:]
+    }
+
+    /// 出口 IP 探测：转发核心 probe.outboundIp，结果平铺原样回
+    /// （url/body/delay/chains/error/route/reused + 顶层 epoch/version
+    /// stamp，与上游 OutboundIp.fromJson 同形状）。旧版无此命令，
+    /// 主 App 只能写死「不支持」，检测页恒空。
+    private func probeOutboundIp(
+        _ request: [String: Any]
+    ) async throws -> [String: Any] {
+        let proxy = try Self.nameParam(request, cmd: "probeOutboundIp")
+        let urls = Self.stringList(request["urls"], key: "urls").items
+            .filter { !$0.isEmpty }
+        guard !urls.isEmpty else {
+            throw CommandError("probeOutboundIp 需要 urls")
+        }
+        let timeoutMs = min(max(Self.intValue(request["timeout"]) ?? 8000, 100), 60000)
+        var params: [String: Any] = [
+            "proxy": proxy, "urls": urls, "timeout": timeoutMs,
+        ]
+        if let reuse = request["reuse"] as? String, !reuse.isEmpty {
+            params["reuse"] = reuse
+        }
+        return try await forwardRPC(
+            "probe.outboundIp", params: params,
+            timeout: TimeInterval(timeoutMs) / 1000 + 10)
+    }
+
+    /// 服务解锁探测：转发核心 probe.services，回 {items:[…]}，
+    /// 每项形状与上游 ServiceItem.fromJson 对齐（name/status/region/
+    /// ip/delay/chains/checkedAt + 顶层 epoch/version）。核心若回裸
+    /// 数组包一层 items，不让主 App 解析到空列表冒充无结果。
+    private func probeServices(
+        _ request: [String: Any]
+    ) async throws -> [String: Any] {
+        let proxy = try Self.nameParam(request, cmd: "probeServices")
+        let names = Self.stringList(request["names"], key: "names").items
+            .filter { !$0.isEmpty }
+        guard !names.isEmpty else {
+            throw CommandError("probeServices 需要 names")
+        }
+        let timeoutMs = min(max(Self.intValue(request["timeout"]) ?? 8000, 100), 60000)
+        var result = try await forwardRPC(
+            "probe.services",
+            params: ["proxy": proxy, "names": names, "timeout": timeoutMs],
+            timeout: TimeInterval(timeoutMs) / 1000 + 10)
+        if result["items"] == nil, let array = result["result"] as? [Any] {
+            result = ["items": array]
+        }
+        guard result["items"] is [Any] else {
+            throw CommandError("probe.services 返回缺少 items，无法解析服务检测结果")
+        }
+        return result
     }
 
     private static func nameParam(
@@ -3634,8 +3721,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 timeout: TimeInterval(timeoutMs) / 1000 + 5
             )
             let object = Self.jsonDictionary(from: data) ?? [:]
-            let value = Self.intValue(object["value"]) ?? -2
-            return DelayResult(index: index, name: name, value: value, error: nil)
+            guard let value = Self.intValue(object["value"]) else {
+                // 缺 value 不是测速失败读数：带 error 回，主 App 不再
+                // 把 -2 当节点不可达展示。
+                return DelayResult(
+                    index: index, name: name, value: -2,
+                    error: "delay.test 返回缺少 value：\(String(describing: object.keys.sorted()))")
+            }
+            let coreError = (object["error"] as? String)
+                .flatMap { $0.isEmpty ? nil : $0 }
+            return DelayResult(
+                index: index, name: name, value: value, error: coreError)
         } catch {
             return DelayResult(index: index, name: name, value: -2, error: error.localizedDescription)
         }

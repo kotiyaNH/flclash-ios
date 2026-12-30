@@ -1,5 +1,12 @@
 # HANDOFF
 
+## 2026-12-30 三 bug 修复 + 排除页（已批准推送构建，不发 Release）
+- 检测写死：扩展 handleCommand 加 probeOutboundIp/probeServices 转发 core probe.outboundIp{proxy,urls,timeout,reuse?}/probe.services{proxy,names,timeout}（含 RPC 名别名，services 裸数组包 items、缺 items 报错）；Dart outboundIp/checkServices 改走 _cmd 按上游 DTO fromJson 形状解析（stamp 顶层 epoch/version，字段防御填充），不再回不支持/[]。
+- 测速：Dart 读 delay error 按节点记录、缺 value 抛 delay_failed（不用 core_unavailable，免一坏节点取消整组扫测）；信号量限并发 4（上游 32 并发压扩展）；删盲重试；去每探针 engineStatus，改读状态缓存 configLevel/lastError，level0（fallback 空配置）engineStatus 报 failed 带 fault，testDelay/probe 前报配置未生效带错。扩展 delay 缺 value/core error 带 error 回。
+- 流量造零：扩展 traffic 无样本回 hasSample:false + subscribed/events/unparsed/failures/streamError 诊断（onlyProxy 无样本 error 带诊断）；Dart watchTraffic 无样本不造零、保留上一样本继续轮询，用量 snapshot/reset/take 见 hasSample:false 不入账不重定基；traffic 订阅加第二档重试（去 credit/maxBatch* 攒批键、保留 intervalMs/onlyProxy，trafficProxy 不再只有一档）。
+- 排除页：每应用品牌色+首字头像替全同占位图标；官方 Scaffold 搜索（searchInBar）+ 全选/取消全选（只作用可见行）+ 启用开关（关时勾选保留、隧道不注入排除域名，IosTunnelSettings.load 认 ios.accessEnabled）；预置全勾选迁移：prefs 域名集恰等于全集且无 ios.accessTouched 交互标记时一次性清除，手动全选有标记不清。原路由/DNS/MTU/锁定/手动域名功能保留。
+- 验证：selfcheck 25/0/3（与基线同）；overlay 叠上游副本 apply_overlay 实跑全锚点命中 EXIT=0；迁移/信号量逻辑仿真过。Dart/Swift 无本地 SDK 未编译，CI 首编为准；构建由主聊盯。
+
 ## 2026-12-30 打包 chmod 容错修复
 - 根因：framework 未必有同名二进制（objective_c.framework 无 objective_c 文件），打包步 chmod 缺失文件在 set -e/pipefail 下 exit 杀步。
 - 修 app-ios/flclash-ios-app.yml.txt 打包步：主二进制/扩展、Mach-O 全扫（find -print0 + file 识别）、framework 同名二进制三处均先 [ -f ] 判存、缺失跳过明示、chmod 失败 || true 不 exit。全仓（除上游 app/）扫 chmod 仅此文件三处，无同类残留。YAML 解析过；本地仿真 objective_c 缺失只跳过、EXIT_OK。
