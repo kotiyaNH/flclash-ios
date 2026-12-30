@@ -1,5 +1,10 @@
 # HANDOFF
 
+## 2026-12-30 打包 chmod 容错修复
+- 根因：framework 未必有同名二进制（objective_c.framework 无 objective_c 文件），打包步 chmod 缺失文件在 set -e/pipefail 下 exit 杀步。
+- 修 app-ios/flclash-ios-app.yml.txt 打包步：主二进制/扩展、Mach-O 全扫（find -print0 + file 识别）、framework 同名二进制三处均先 [ -f ] 判存、缺失跳过明示、chmod 失败 || true 不 exit。全仓（除上游 app/）扫 chmod 仅此文件三处，无同类残留。YAML 解析过；本地仿真 objective_c 缺失只跳过、EXIT_OK。
+- 实际 workflow 须浏览器整文件替换 txt 后才生效。
+
 ## 2026-12-30 十路迭代第5-9版统一推送（不构建，待真机复验）
 - 本批文件：app-ios/overlay/lib/core/ios_backend.dart、app-ios/overlay/lib/views/ios_access.dart、prototype/Tunnel/PacketTunnelProvider.swift、prototype/Tunnel/ConcordCore.swift、prototype/Shared/ConfigSanitizer.swift、app-ios/tools/apply_overlay.py、app-ios/overlay/ios/Runner/AppDelegate.swift、app-ios/overlay/ios/Runner/SceneDelegate.swift（新）、app-ios/flclash-ios-app.yml.txt、app-ios/README.md，及本 HANDOFF。
 - 验证：docs/selfcheck.py 过 25 / 不过 0 / 警告 3（警告为既有口径：tunnel.geo/tunnel.start 通知名、App/Tunnel 未定义引用粗查白名单缺项）；推送前远端 main head 与上次同步一致，SceneDelegate.swift 远端不存在确认为新文件。

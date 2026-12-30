@@ -353,12 +353,28 @@ jobs:
           echo "版本定版: 主 App 与扩展同为 $APP_VERSION ($APP_BUILD)"
           # ESign 重签按执行位识别 Mach-O：App/sqlite3 天生 0644 会漏签，
           # 旧 ad-hoc seal 残留与主 App 不同 Team 会被 dyld 瞬杀。统一 755 并删旧 seal。
-          chmod 755 "$APP/Runner" "$APP/PlugIns/FlClashTunnel.appex/FlClashTunnel"
-          find "$APP" -type f -exec file {} + | grep "Mach-O" | cut -d: -f1 | while read -r f; do chmod 755 "$f"; done
+          # 只 chmod 实际存在的 Mach-O：framework 未必有同名二进制
+          # （如 objective_c.framework 无 objective_c 文件），缺失跳过，
+          # 绝不因单个缺失在 set -e/pipefail 下 exit 杀打包步。
+          for f in "$APP/Runner" "$APP/PlugIns/FlClashTunnel.appex/FlClashTunnel"; do
+            if [ -f "$f" ]; then chmod 755 "$f" || true; else echo "ℹ️ 跳过缺失文件: $f"; fi
+          done
+          find "$APP" -type f -print0 2>/dev/null | while IFS= read -r -d '' f; do
+            [ -f "$f" ] || continue
+            case "$(file -b "$f" 2>/dev/null || true)" in
+              *Mach-O*) chmod 755 "$f" || true ;;
+            esac
+          done || true
           find "$APP" -name _CodeSignature -type d -prune -exec rm -rf {} + 2>/dev/null || true
           for fw in "$APP"/Frameworks/*.framework; do
-            chmod 755 "$fw/$(basename "$fw" .framework)" 2>/dev/null || true
-            rm -rf "$fw/_CodeSignature"
+            [ -d "$fw" ] || continue
+            fw_bin="$fw/$(basename "$fw" .framework)"
+            if [ -f "$fw_bin" ]; then
+              chmod 755 "$fw_bin" || true
+            else
+              echo "ℹ️ 跳过无同名二进制的 framework: $fw"
+            fi
+            rm -rf "$fw/_CodeSignature" || true
           done
           rm -rf /tmp/Payload && mkdir -p /tmp/Payload
           ditto "$APP" /tmp/Payload/FlClash.app
