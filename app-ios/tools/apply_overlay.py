@@ -165,6 +165,7 @@ def ios_plist_and_icon():
         "NSLocationWhenInUseUsageDescription":
             "FlClash 需要定位权限检测当前 Wi-Fi 名称，用于连接状态判断",
         "FlutterDeepLinkingEnabled": False,
+        "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
         # Localizations the Dart side actually ships (arb/ + l10n.dart
         # supportedLocales). Without this iOS treats the app as
         # English-only: system dialogs, shortcut labels and the
@@ -1081,6 +1082,43 @@ edit("lib/providers/actions/profiles.dart",
      "              ),\n"
      "            )\n"
      "          : link.isShareLink")
+
+
+# Subscription download on iOS: first import has no tunnel yet, so the
+# fetch is DIRECT and many subscription hosts are slow/blocked direct;
+# upstream 20s timeout always expired on device. Give 60s, send the
+# clash UA as a real header (client.userAgent set inside findProxy is
+# too late for some servers), and retry once on timeout.
+edit("lib/common/constant.dart",
+     "const downloadTimeoutDuration = Duration(seconds: 20);",
+     "const downloadTimeoutDuration = Duration(seconds: 60);")
+edit("lib/common/request.dart",
+     "          options: Options(responseType: responseType, headers: target.headers),",
+     "          options: Options(responseType: responseType, headers: {\n"
+     "            ...target.headers,\n"
+     "            if (_userAgent != null) 'User-Agent': _userAgent!(),\n"
+     "          }),")
+edit("lib/common/request.dart",
+     "  Future<Response<Uint8List>> getFileResponseForUrl(String url) async =>\n"
+     "      _download<Uint8List>(url, ResponseType.bytes);",
+     "  Future<Response<Uint8List>> getFileResponseForUrl(String url) async {\n"
+     "    try {\n"
+     "      return await _download<Uint8List>(url, ResponseType.bytes);\n"
+     "    } on DioException catch (e) {\n"
+     "      if (e.type != DioExceptionType.receiveTimeout &&\n"
+     "          e.type != DioExceptionType.connectionTimeout) rethrow;\n"
+     "      return _download<Uint8List>(url, ResponseType.bytes);\n"
+     "    }\n"
+     "  }")
+edit("lib/common/request.dart",
+     "      return await _download<String>(url, ResponseType.plain);",
+     "      try {\n"
+     "        return await _download<String>(url, ResponseType.plain);\n"
+     "      } on DioException catch (e) {\n"
+     "        if (e.type != DioExceptionType.receiveTimeout &&\n"
+     "            e.type != DioExceptionType.connectionTimeout) rethrow;\n"
+     "        return await _download<String>(url, ResponseType.plain);\n"
+     "      }")
 
 
 if failures:
