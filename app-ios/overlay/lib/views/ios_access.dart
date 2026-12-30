@@ -119,100 +119,118 @@ class _IosAccessViewState extends m.State<IosAccessView> {
     super.dispose();
   }
 
+  static const _apps = <(String, List<String>)>[
+    ('微信', ['weixin.qq.com', 'wx.qq.com', 'wechat.com', 'qpic.cn']),
+    ('QQ', ['qq.com', 'qzone.qq.com', 'gtimg.cn']),
+    ('支付宝', ['alipay.com', 'alipayobjects.com', 'antgroup.com']),
+    ('淘宝', ['taobao.com', 'tmall.com', 'alicdn.com', 'tbcdn.cn']),
+    ('京东', ['jd.com', '360buyimg.com', 'jdcloud.com']),
+    ('哔哩哔哩', ['bilibili.com', 'bilivideo.com', 'hdslb.com', 'biliapi.net']),
+    ('抖音', ['douyin.com', 'douyinvod.com', 'byteimg.com', 'snssdk.com']),
+    ('网易云音乐', ['music.163.com', 'music.126.net', 'netease.com']),
+    ('银行/支付', ['icbc.com.cn', 'ccb.com', 'abchina.com', 'boc.cn', 'bankcomm.com', 'cmbchina.com', 'unionpay.com']),
+    ('美团', ['meituan.com', 'meituan.net', 'dianping.com']),
+    ('拼多多', ['pinduoduo.com', 'yangkeduo.com', 'pddpic.com']),
+    ('小红书', ['xiaohongshu.com', 'xhscdn.com']),
+    ('微博', ['weibo.com', 'weibo.cn', 'sinaimg.cn']),
+    ('高德/百度地图', ['amap.com', 'autonavi.com', 'baidu.com', 'bdstatic.com']),
+    ('Apple 服务', ['apple.com', 'icloud.com', 'mzstatic.com']),
+  ];
+
+  Set<String> get _domainSet => _domains.text
+      .split('\n')
+      .map((e) => e.trim().toLowerCase())
+      .where((e) => e.isNotEmpty)
+      .toSet();
+
+  Future<void> _toggleApp(List<String> domains, bool on) async {
+    final set = _domainSet;
+    if (on) {
+      set.addAll(domains);
+    } else {
+      set.removeAll(domains);
+    }
+    setState(() => _domains.text = set.join('\n'));
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(IosTunnelSettings.excludedDomainsKey, _domains.text);
+  }
+
+  m.Widget _row(String title, String subtitle, bool checked, void Function(bool) onChanged) {
+    return m.GestureDetector(
+      behavior: m.HitTestBehavior.opaque,
+      onTap: () => onChanged(!checked),
+      child: m.Padding(
+        padding: const m.EdgeInsets.symmetric(vertical: 12),
+        child: m.Row(
+          children: [
+            m.Icon(
+              checked ? m.Icons.check_box : m.Icons.check_box_outline_blank,
+              color: checked ? m.Theme.of(context).colorScheme.primary : null,
+            ),
+            const m.SizedBox(width: 12),
+            m.Expanded(
+              child: m.Column(
+                crossAxisAlignment: m.CrossAxisAlignment.start,
+                children: [
+                  m.Text(title, style: const m.TextStyle(fontSize: 16)),
+                  m.Text(subtitle, style: const m.TextStyle(fontSize: 12)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   m.Widget build(m.BuildContext context) {
+    // NOTE: no TextField/Dropdown/Switch here — under PrismApp (no
+    // MaterialApp ancestor) those render as a grey error block.
     return m.Scaffold(
-      appBar: m.AppBar(title: const m.Text('排除与 DNS（iOS）')),
+      appBar: m.AppBar(title: const m.Text('排除应用（iOS）')),
       body: !_loaded
           ? const m.Center(child: m.CircularProgressIndicator())
           : m.ListView(
               padding: const m.EdgeInsets.all(16),
               children: [
                 const m.Text(
-                  'iOS 没有 MDM 时不能按应用排除流量，这里是等价做法：'
-                  '排除路由绕过隧道直连，排除域名强制走 DIRECT。',
+                  '勾选的应用强制直连（不走代理）。iOS 没有 MDM 时系统不允许真按应用排除，'
+                  '这里按应用常用域名强制 DIRECT 实现等价效果，个别流量可能仍走代理。'
+                  '改动下次开启隧道生效。',
                 ),
-                const m.SizedBox(height: 16),
-                m.TextField(
-                  controller: _routes,
-                  maxLines: 4,
-                  // Refresh the kill-switch conflict hint below as the
-                  // excluded-routes text changes.
-                  onChanged: (_) => setState(() {}),
-                  decoration: const m.InputDecoration(
-                    labelText: '排除路由（每行一个 CIDR，如 192.168.0.0/16）',
-                    border: m.OutlineInputBorder(),
+                const m.SizedBox(height: 8),
+                for (final (name, domains) in _apps)
+                  _row(
+                    name,
+                    domains.join('、'),
+                    domains.every(_domainSet.contains),
+                    (on) => unawaited(_toggleApp(domains, on)),
                   ),
-                ),
+                const m.Divider(),
+                _row('全流量锁定（防泄漏）', '连接中丢弃隧道外流量；填了排除路由时锁定让步', _killSwitch,
+                    (v) => setState(() => _killSwitch = v)),
+                _row('DNS: fake-ip（防泄漏）', '点按切换 fake-ip / redir-host / off，当前 $_dnsMode', _dnsMode == 'fake-ip',
+                    (_) => setState(() => _dnsMode = switch (_dnsMode) {
+                          'fake-ip' => 'redir-host',
+                          'redir-host' => 'off',
+                          _ => 'fake-ip',
+                        })),
+                _row('MTU $_mtu', '点按切换 1280 / 1400 / 1500', _mtu == 1400,
+                    (_) => setState(() => _mtu = switch (_mtu) { 1280 => 1400, 1400 => 1500, _ => 1280 })),
                 const m.SizedBox(height: 16),
-                m.TextField(
-                  controller: _domains,
-                  maxLines: 4,
-                  decoration: const m.InputDecoration(
-                    labelText: '排除域名（每行一个，如 example.com）',
-                    border: m.OutlineInputBorder(),
-                  ),
-                ),
-                const m.SizedBox(height: 16),
-                m.DropdownButtonFormField<String>(
-                  initialValue: _dnsMode,
-                  decoration: const m.InputDecoration(
-                    labelText: 'DNS 模式',
-                    border: m.OutlineInputBorder(),
-                  ),
-                  items: const [
-                    m.DropdownMenuItem(
-                      value: 'fake-ip',
-                      child: m.Text('fake-ip（防泄漏，默认）'),
+                m.GestureDetector(
+                  onTap: _save,
+                  child: m.Container(
+                    padding: const m.EdgeInsets.symmetric(vertical: 14),
+                    alignment: m.Alignment.center,
+                    decoration: m.BoxDecoration(
+                      color: m.Theme.of(context).colorScheme.primary,
+                      borderRadius: m.BorderRadius.circular(12),
                     ),
-                    m.DropdownMenuItem(
-                      value: 'redir-host',
-                      child: m.Text('redir-host'),
-                    ),
-                    m.DropdownMenuItem(
-                      value: 'off',
-                      child: m.Text('off（不覆盖订阅 DNS）'),
-                    ),
-                  ],
-                  onChanged: (v) => setState(() => _dnsMode = v ?? 'fake-ip'),
-                ),
-                const m.SizedBox(height: 16),
-                m.DropdownButtonFormField<int>(
-                  initialValue: _mtu,
-                  decoration: const m.InputDecoration(
-                    labelText: 'MTU',
-                    border: m.OutlineInputBorder(),
+                    child: const m.Text('保存设置', style: m.TextStyle(color: m.Colors.white, fontSize: 16)),
                   ),
-                  items: const [
-                    m.DropdownMenuItem(value: 1280, child: m.Text('1280')),
-                    m.DropdownMenuItem(value: 1400, child: m.Text('1400（默认）')),
-                    m.DropdownMenuItem(value: 1500, child: m.Text('1500')),
-                  ],
-                  onChanged: (v) => setState(() => _mtu = v ?? 1400),
                 ),
-                const m.SizedBox(height: 16),
-                m.SwitchListTile(
-                  contentPadding: m.EdgeInsets.zero,
-                  title: const m.Text('全流量锁定（防泄漏，默认开）'),
-                  subtitle: const m.Text(
-                    '连接中、重连和切换网络时，系统丢弃隧道外流量，'
-                    '不让它直连泄漏；手动断开后恢复直连。'
-                    '局域网（隔空投送/隔空播放等）、推送和蜂窝服务'
-                    '仍走系统直连，保证可用。'
-                    '注意：锁定开启时系统会忽略排除路由，两者只能选一——'
-                    '填了排除路由时本次启动优先排除路由、锁定不生效，'
-                    '清空排除路由后锁定自动恢复。排除域名不受影响。',
-                  ),
-                  value: _killSwitch,
-                  onChanged: (v) => setState(() => _killSwitch = v),
-                ),
-                if (_killSwitch && _routes.text.trim().isNotEmpty)
-                  const m.Text(
-                    '当前已填排除路由：保存后下次开启隧道将优先排除路由，'
-                    '全流量锁定不生效。',
-                  ),
-                const m.SizedBox(height: 24),
-                m.FilledButton(onPressed: _save, child: const m.Text('保存')),
               ],
             ),
     );
