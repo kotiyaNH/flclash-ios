@@ -486,70 +486,21 @@ edit("lib/bootstrap.dart",
 # package, so its error must explain that, not leak a StateError).
 edit("lib/views/tools.dart",
      "        const TailscaleEntry(),",
-     "        if (system.isIOS)\n"
-     "          const _IosUnsupportedItem(\n"
-     "            title: 'Tailscale',\n"
-     "            message: 'iOS 隧道扩展未集成 Tailscale，登录与组网在此不可用。',\n"
-     "          )\n"
-     "        else\n"
-     "          const TailscaleEntry(),")
+     "        if (!system.isIOS) const TailscaleEntry(),")
 edit("lib/views/tools.dart",
      "      const MitmSection(),",
-     "      if (system.isIOS)\n"
-     "        generateSection(\n"
-     "          title: 'MITM',\n"
-     "          items: const [\n"
-     "            _IosUnsupportedItem(\n"
-     "              title: 'MITM（HTTPS 解密）',\n"
-     "              message: 'iOS 隧道扩展未集成 MITM，证书生成、模块与抓包在此不可用，'\n"
-     "                  '开启也不会解密任何流量。',\n"
-     "            ),\n"
-     "          ],\n"
-     "        )\n"
-     "      else\n"
-     "        const MitmSection(),")
-tools = root / "lib/views/tools.dart"
-tools.write_text(tools.read_text() + """
-
-class _IosUnsupportedItem extends StatelessWidget {
-  const _IosUnsupportedItem({required this.title, required this.message});
-
-  final String title;
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListItem.open(
-      title: Text(title),
-      subtitle: const Text('iOS 不支持'),
-      widget: IosUnsupportedView(title: title, message: message),
-    );
-  }
-}
-""")
-print("patched lib/views/tools.dart (IosUnsupportedItem)")
-
-edit("lib/views/config/general.dart",
-     "import 'package:fl_clash/views/config/on_demand.dart';",
-     "import 'package:fl_clash/views/config/on_demand.dart';\n"
-     "import 'package:fl_clash/views/ios_access.dart';")
+     "      if (!system.isIOS) const MitmSection(),")
 edit("lib/views/config/general.dart",
      "      ListItem.open(\n"
      "        title: Text(appLocalizations.onDemand),\n"
      "        widget: const OnDemandView(),\n"
      "      ),",
-     "      ListItem.open(\n"
-     "        title: Text(appLocalizations.onDemand),\n"
-     "        subtitle: system.isIOS ? const Text('iOS 不支持') : null,\n"
-     "        widget: system.isIOS\n"
-     "            ? const IosUnsupportedView(\n"
-     "                title: '按需连接',\n"
-     "                message: 'iOS 未接按需连接规则（NEOnDemandRule），'\n"
-     "                    '按 Wi-Fi 名称自动启停在此不可用，保存的规则不会生效。'\n"
-     "                    '请手动开关隧道，或用排除路由/域名绕过指定流量。',\n"
-     "              )\n"
-     "            : const OnDemandView(),\n"
-     "      ),")
+     "      if (!system.isIOS)\n"
+     "        ListItem.open(\n"
+     "          title: Text(appLocalizations.onDemand),\n"
+     "          widget: const OnDemandView(),\n"
+     "        ),")
+
 
 edit("lib/views/config/network.dart",
      "import 'package:fl_clash/views/config/tun.dart';",
@@ -656,6 +607,25 @@ edit("lib/views/about.dart",
      "              onPressed: onCheckUpdate,\n"
      "            ),\n"
      "          ],")
+
+edit("lib/views/about.dart",
+     "          _buildMoreSection(context, buildLeading),",
+     "          generateSection(\n"
+     "            title: '版权声明',\n"
+     "            items: const [\n"
+     "              ListItem(\n"
+     "                title: Text('仅供 kotiya 本人自用'),\n"
+     "                subtitle: Text('非官方移植，仅供 kotiya 本人自用，禁止分发与商用；他人取得使用与作者无关，后果自负。无任何担保，使用风险自担，请遵守当地法律法规。上游 FlClash / Concord 版权归原作者所有，按 GPL-3.0 许可，保留上游署名。'),\n"
+     "              ),\n"
+     "            ],\n"
+     "          ),\n"
+     "          _buildMoreSection(context, buildLeading),")
+# First-launch disclaimer: prepend personal-use notice; existing consent
+# flow already blocks entry until Agree (decline loops/exits).
+edit("lib/views/disclaimer.dart",
+     "  List<({String title, String content})> _terms(AppLocalizations l) => [",
+     "  List<({String title, String content})> _terms(AppLocalizations l) => [\n"
+     "    (title: '重要声明（不同意请勿使用）', content: '非官方移植，仅供 kotiya 本人自用，禁止分发与商用；他人取得使用与作者无关，后果自负。无任何担保，使用风险自担，请遵守当地法律法规。上游 FlClash / Concord 版权归原作者所有，按 GPL-3.0 许可，保留上游署名。'),")
 
 # Follow-system color: dynamic_color has no iOS accent, so the seed fell
 # back to the fixed brand red. Ask AppDelegate for the real system
