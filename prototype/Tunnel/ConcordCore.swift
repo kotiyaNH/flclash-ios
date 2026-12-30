@@ -630,7 +630,7 @@ final class ConcordCore: @unchecked Sendable {
     func recentLogs(
         limit: Int = 200, minSeverity: Int? = nil, sinceSeq: UInt64? = nil
     ) -> (lines: [String], entries: [[String: Any]],
-          latestSeq: UInt64, gap: Bool) {
+          latestSeq: UInt64, gap: Bool, hasMore: Bool) {
         lock.lock()
         defer { lock.unlock() }
         let latestSeq = nextLogSeq
@@ -671,7 +671,10 @@ final class ConcordCore: @unchecked Sendable {
                 "source": entry.source,
             ]
         }
-        return (lines, entries, latestSeq, gap)
+        // hasMore：增量被 limit 截断时为 true，调用方以本批最后
+        // 一条 seq 为 sinceSeq 续拉，不要直接跳 latestSeq（会跳条）。
+        return (lines, entries, latestSeq, gap,
+                sinceSeq != nil && selected.count > tail.count)
     }
 
     /// 当前最大日志 seq（status/logs 增量游标）。

@@ -920,6 +920,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             core.appendLog("config.apply fallback MATCH,REJECT 兜底完成："
                 + "\(String(text.prefix(500)))")
             failClosed = true
+            stateLock.lock()
+            currentProfilePath = rejectFile.path
+            stateLock.unlock()
+            rescanDNSAfterApply(yaml: rejectYAML, label: "fallback 兜底")
         } catch {
             appendStartupLine("fallback MATCH,REJECT 兜底 apply 失败"
                 + "（\(error.localizedDescription)），落核心空配置")
@@ -1685,7 +1689,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 避免回陈旧表；日志环保留宿主行与已收核心行）。有新需求则
     /// 按剩余时间重排。代际变化/stop 后自动作废。
     private func scheduleStreamIdleCheck(
-        _ kind: StreamKind, generation gen: UInt64
+        _ kind: StreamKind, generation gen: UInt64,
+        after delay: TimeInterval = 30
     ) {
         guard kind.demandGated else { return }
         let work = DispatchWorkItem { [weak self] in
@@ -1695,10 +1700,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let requestID = self.streamRequestIDs[kind.rawValue]
             let running = self.tunRunning
             self.stateLock.unlock()
-            guard running, let demandAt else { return }
+            guard let demandAt else { return }
+            if !running {
+                // 启动期先订的 log：tun 还没起先顺延，起来后再判空闲。
+                self.scheduleStreamIdleCheck(
+                    kind, generation: gen, after: 30)
+                return
+            }
             let idle = Date().timeIntervalSince(demandAt)
             if idle < 30 {
-                self.scheduleStreamIdleCheck(kind, generation: gen)
+                self.scheduleStreamIdleCheck(
+                    kind, generation: gen, after: max(1, 30 - idle))
                 return
             }
             guard let requestID else { return }
@@ -1706,8 +1718,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // 复核：检查期间可能已有新需求/新订阅。
             let stillIdle = self.streamDemandAt[kind.rawValue]
                 .map { Date().timeIntervalSince($0) >= 30 } ?? false
+            var removed = false
             if stillIdle,
                self.streamRequestIDs[kind.rawValue] == requestID {
+                removed = true
                 self.streamRequestIDs.removeValue(forKey: kind.rawValue)
                 if kind == .connection {
                     self.connectionsByID = [:]
@@ -1718,7 +1732,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
             self.stateLock.unlock()
-            if stillIdle {
+            if removed {
                 self.core.cancelStream(requestID: requestID)
                 self.core.appendLog(
                     "\(kind.rawValue) 流 30 秒无命令需求，已退订省电；"
@@ -1730,7 +1744,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         streamIdleWork[kind.rawValue] = work
         stateLock.unlock()
         DispatchQueue.global(qos: .utility)
-            .asyncAfter(deadline: .now() + 30, execute: work)
+            .asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func handleStreamResync(_ kind: StreamKind, generation gen: UInt64) {
@@ -1934,7 +1948,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     ///  ended:[{id,reason,endedAt,message?}]}（上游 dto.dart）。
     /// 顺序 opened→counters→closed→ended（ConnectionBook 同序）；
     /// counters 只合并已在表连接（未知 id 忽略，等 opened/快照，
-    /// 不造占位连接 inflating 连接数）；ended 只记原因不移除，
+    /// 不造占位连接虚增连接数）；ended 只记原因不移除，
     /// 移除以 closed 为准。四键皆无时才走旧 type 形兜底（旧核心）。
     private func applyConnectionEvent(_ data: Data) {
         guard let event = Self.jsonDictionary(from: data) else {
@@ -2445,9 +2459,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     //                                                     splitKnown,proxyUp?,proxyDown?,directUp?,directDown?}
     //   {"cmd":"traffic","onlyProxy":true}                代理分流同四字段+onlyProxy:true；
     //                                                     无样本回 error，不拿未过滤总量冒充
-    //   {"cmd":"logs","limit":200,"level":"warning"}      {logs:[String],entries:[{level,time,text,source}],
-    //                                                     startupLogs:[String],startupEntries:[{level,time,
-    //                                                     text,source:"startup",stage?}]}（level 可选过滤）
+    //   {"cmd":"logs","limit":200,"level":"warning","sinceSeq":N}
+    //                                                     {logs:[String],entries:[{seq,level,time,text,source}],
+    //                                                     startupLogs,startupEntries:[{seq,…}],
+    //                                                     latestSeq,gap}（sinceSeq 增量；gap=true 须全量重拉）
     //   {"cmd":"providers"} / {"cmd":"provider.list"}     {providers:[…],total,truncated}（provider.list）
     //   {"cmd":"provider","name":"…"}                     {provider:{…}|null,found}（provider.get）
     //   {"cmd":"updateProvider","name":"…"}               {name,updated:true,…}（provider.update，下载可久）
@@ -2471,7 +2486,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     //                                                     无 offset 回最新 limit 条；带 offset 按
     //                                                     插入序分页（offset+=shown 直到 shown=0）
     //   {"cmd":"closeConnection","id":"…"}                {closed:1,id}
+    //   {"cmd":"closeConnections","ids":[…]}              {closed:N,ids:[…]} 批量（connection.close）；
+    //                                                     无 ids 或 all:true = 全关 {closedAll:true,closed:N}
     //   {"cmd":"closeAllConnections"}                     {closedAll:true}
+    //   {"cmd":"trafficReset"} / {"cmd":"traffic.reset"}    {reset:true}（traffic.reset，累计清零）
+    //   {"cmd":"usageTake"} / {"cmd":"usage.take"}          {id,entries:[{slot,app,domain,host,node,
+    //                                                     direct,up,down}],total,truncated}（usage.take）
+    //   {"cmd":"usageAck","id":N} / {"cmd":"usage.ack"}     {acked:true,id}（usage.ack 两阶段确认）
+    //   {"cmd":"usageStop"} / {"cmd":"usage.stop"}          {stopped:true}（usage.stop）
+    //   {"cmd":"capabilities"} / {"cmd":"core.capabilities"} 核心能力表原样（core.capabilities）
+    //   {"cmd":"validate","path":"…"?} / {"cmd":"config.validate"}
+    //                                                     {issues:[…],…}（config.validate {profile:{path}}；
+    //                                                     无 path 校验当前生效 profile）
+    //   {"cmd":"validateProxies","proxies":[…]}           {issues:[{index,message}]}（validate.proxies）
+    //   {"cmd":"validateFilters","filters":[…]}           {issues:[{index,message}]}（validate.filters）
+    //   {"cmd":"delays","names":[…]?,"limit":512}          {delays:[{name,value,url?,time}],total,
+    //                                                     subscribed}（events.watch delay 缓存）
     //   {"cmd":"delay","name":"…","url":"…","timeout":5000}
     //   {"cmd":"delay","group":"…","url":"…","timeout":5000}
     //                                                     {name?,value?,group?,results:[{name,value,error?}]}
@@ -2513,10 +2543,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             switch cmd {
             case "status":
                 // 状态被轮询时顺带补订没订上的流（异步，不拖慢响应）。
+                // 只补 traffic：connection/log 是需求门控流，status
+                // 轮询不算需求，否则门控被轮询永久续命。
                 Task { [weak self] in
                     await self?.ensureStream(.traffic)
                     await self?.ensureStream(.trafficProxy)
-                    await self?.ensureStream(.connection)
                 }
                 return Self.response(ok: true, result: statusObject())
             case "traffic":
@@ -2579,6 +2610,36 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 recentEnded = []
                 stateLock.unlock()
                 return Self.response(ok: true, result: ["closedAll": true, "closed": count])
+            case "closeConnections", "connection.close":
+                return Self.response(
+                    ok: true, result: try await closeConnections(request))
+            case "trafficReset", "resetTraffic", "traffic.reset":
+                return Self.response(
+                    ok: true, result: try await trafficReset())
+            case "usageTake", "takeUsage", "usage.take":
+                return Self.response(
+                    ok: true, result: try await usageTake(request))
+            case "usageAck", "ackUsage", "usage.ack":
+                return Self.response(
+                    ok: true, result: try await usageAck(request))
+            case "usageStop", "stopUsage", "usage.stop":
+                return Self.response(
+                    ok: true, result: try await usageStop())
+            case "capabilities", "core.capabilities":
+                return Self.response(
+                    ok: true, result: try await forwardRPC(
+                        "core.capabilities", params: [:], timeout: 10))
+            case "validate", "validateConfig", "config.validate":
+                return Self.response(
+                    ok: true, result: try await validateConfig(request))
+            case "validateProxies", "validate.proxies":
+                return Self.response(
+                    ok: true, result: try await validateProxies(request))
+            case "validateFilters", "validate.filters":
+                return Self.response(
+                    ok: true, result: try await validateFilters(request))
+            case "delays":
+                return Self.response(ok: true, result: delaysObject(request))
             case "delay":
                 return Self.response(ok: true, result: try await handleDelay(request))
             case "settings":
@@ -2660,6 +2721,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 同行。level 可选过滤（debug/info/warning/error/silent，
     /// 未知级保留）；不带 level 全回，兼容原型 App。
     private func logsObject(_ request: [String: Any]) -> [String: Any] {
+        // logs 命令即需求：续命门控并按需补订（异步，本次先回环内
+        // 已有条目，核心新日志下一轮增量带出）。
+        touchStreamDemand(.log)
+        Task { [weak self] in await self?.ensureStream(.log) }
         let limit = min(max(Self.intValue(request["limit"]) ?? 200, 1), 500)
         var minSeverity: Int?
         var levelName: String?
@@ -2667,16 +2732,53 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             levelName = ConcordCore.normalizeLogLevel(rawLevel)
             minSeverity = ConcordCore.logSeverity(rawLevel)
         }
-        let recent = core.recentLogs(limit: limit, minSeverity: minSeverity)
+        let sinceSeq = Self.intValue(request["sinceSeq"])
+            .flatMap { $0 >= 0 ? UInt64($0) : nil }
+        let recent = core.recentLogs(
+            limit: limit, minSeverity: minSeverity, sinceSeq: sinceSeq)
         let startup = startupSnapshot(minSeverity: minSeverity)
         var result: [String: Any] = [
             "logs": recent.lines,
             "entries": recent.entries,
             "startupLogs": startup.lines,
             "startupEntries": startup.entries,
+            "latestSeq": NSNumber(value: recent.latestSeq),
+            "gap": recent.gap,
+            "hasMore": recent.hasMore,
         ]
+        if let sinceSeq {
+            result["sinceSeq"] = NSNumber(value: sinceSeq)
+        }
         if let levelName { result["level"] = levelName }
         return result
+    }
+
+    /// delays 命令：events.watch delay 事件缓存（+ delay 命令结果）。
+    /// subscribed=false 表示事件流没订上，缓存可能陈旧/为空，
+    /// 不冒充「节点无延迟」。
+    private func delaysObject(_ request: [String: Any]) -> [String: Any] {
+        Task { [weak self] in await self?.ensureStream(.events) }
+        let limit = min(max(Self.intValue(request["limit"])
+            ?? CacheLimit.delays, 1), CacheLimit.delays)
+        let wanted = (request["names"] as? [Any])?
+            .compactMap { $0 as? String }
+        stateLock.lock()
+        var entries = delayOrder.compactMap { delaysByName[$0] }
+        let subscribed = streamRequestIDs[StreamKind.events.rawValue] != nil
+        stateLock.unlock()
+        if let wanted, !wanted.isEmpty {
+            let wantedSet = Set(wanted)
+            entries = entries.filter {
+                wantedSet.contains($0["name"] as? String ?? "")
+            }
+        }
+        let total = entries.count
+        return [
+            "delays": Array(entries.suffix(limit)),
+            "total": total,
+            "truncated": total > limit,
+            "subscribed": subscribed,
+        ]
     }
 
     // MARK: 核心 RPC 转发（provider / rule / geo / dns / proxy 定义）
@@ -2894,6 +2996,122 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    // MARK: traffic.reset / usage / validate 转发
+    //
+    // 口径：traffic.reset {}、usage.take {}→{id,entries:[{slot,app,
+    // domain,host,node,direct,up,down}]}、usage.ack {id}、usage.stop {}
+    // （docs 第 4 节 + 上游 rpc_core_api/dto 对齐）；config.validate
+    // {profile:{path}}→issues（docs）；validate.proxies {proxies}/
+    // validate.filters {filters}→{issues:[{index,message}]}（上游
+    // rpc_core_api，docs 只列方法名）。核心错误原样上抛，不空成功。
+
+    private func trafficReset() async throws -> [String: Any] {
+        var result = try await forwardRPC(
+            "traffic.reset", params: [:], timeout: 10)
+        // 双缓存累计同步清零（速率保留，下一样本覆盖），免得 reset
+        // 后 traffic 命令还回旧累计误导用量统计。
+        stateLock.lock()
+        for key in ["totalUp", "totalDown"] {
+            latestTraffic?[key] = 0
+            latestProxyTraffic?[key] = 0
+        }
+        stateLock.unlock()
+        result["reset"] = true
+        return result
+    }
+
+    private func usageTake(
+        _ request: [String: Any]
+    ) async throws -> [String: Any] {
+        var result = try await forwardRPC(
+            "usage.take", params: [:], timeout: 15)
+        let entries = result["entries"] as? [Any] ?? []
+        let limit = min(max(Self.intValue(request["limit"]) ?? 10000, 1),
+                        10000)
+        result["entries"] = Array(entries.prefix(limit))
+        result["total"] = entries.count
+        result["truncated"] = entries.count > limit
+        // truncated 时主 App 不应 ack（ack 后核心丢弃整批，未取全
+        // 的条目就没了）；带更大 limit 重 take 同一批再 ack。
+        return result
+    }
+
+    private func usageAck(
+        _ request: [String: Any]
+    ) async throws -> [String: Any] {
+        guard let id = Self.intValue(request["id"]) else {
+            throw CommandError("usageAck 需要 id（usageTake 回的批次 id）")
+        }
+        var result = try await forwardRPC(
+            "usage.ack", params: ["id": id], timeout: 10)
+        result["acked"] = true
+        result["id"] = id
+        return result
+    }
+
+    private func usageStop() async throws -> [String: Any] {
+        var result = try await forwardRPC(
+            "usage.stop", params: [:], timeout: 10)
+        result["stopped"] = true
+        return result
+    }
+
+    private func validateConfig(
+        _ request: [String: Any]
+    ) async throws -> [String: Any] {
+        let nested = Self.jsonDictionary(request["profile"])
+        var path = (request["path"] as? String)
+            ?? (request["profilePath"] as? String)
+            ?? (nested?["path"] as? String)
+        if path == nil || path?.isEmpty == true {
+            stateLock.lock()
+            path = currentProfilePath
+            stateLock.unlock()
+        }
+        guard let path, !path.isEmpty else {
+            throw CommandError(
+                "validate 需要 path，且当前无生效 profile 可默认校验"
+                + "（隧道未启动或配置 fallback 中）")
+        }
+        var result = try await forwardRPC(
+            "config.validate",
+            params: ["profile": ["path": path]], timeout: 30)
+        result["path"] = path
+        if result["issues"] == nil { result["issues"] = [Any]() }
+        return result
+    }
+
+    private func validateProxies(
+        _ request: [String: Any]
+    ) async throws -> [String: Any] {
+        guard let proxies = request["proxies"] as? [Any],
+              !proxies.isEmpty else {
+            throw CommandError("validateProxies 需要非空 proxies 数组")
+        }
+        guard proxies.count <= 512 else {
+            throw CommandError(
+                "validateProxies 单次上限 512 个，收到 \(proxies.count)")
+        }
+        return try await forwardRPC(
+            "validate.proxies", params: ["proxies": proxies], timeout: 30)
+    }
+
+    private func validateFilters(
+        _ request: [String: Any]
+    ) async throws -> [String: Any] {
+        guard let filters = request["filters"] as? [Any],
+              !filters.isEmpty,
+              filters.allSatisfy({ $0 is String }) else {
+            throw CommandError("validateFilters 需要非空 filters 字符串数组")
+        }
+        guard filters.count <= 512 else {
+            throw CommandError(
+                "validateFilters 单次上限 512 条，收到 \(filters.count)")
+        }
+        return try await forwardRPC(
+            "validate.filters", params: ["filters": filters], timeout: 30)
+    }
+
     // MARK: select / mode / settings
 
     private func selectProxy(_ request: [String: Any]) async throws -> [String: Any] {
@@ -3016,6 +3234,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 warnings.append("settings.\(item.key) 应用失败：\(error.localizedDescription)")
             }
         }
+        if applied.contains("ipv6") {
+            // ipv6 热改只改核心 config.patch：NE 双栈默认路由/v6 地址/
+            // DNS 与 tun.start address 启动时定版不随热改变。关 ipv6
+            // 时 v6 流量仍进隧道由核心处置（不回 AAAA/拒绝），开
+            // ipv6 时若订阅 dns.ipv6 未同步也可能不一致——明说，
+            // 完整切换须重启隧道。
+            let flag = Self.boolValue(fields["ipv6"])
+            let note = "settings.ipv6 已热改核心（\(flag.map { $0 ? "开" : "关" } ?? "?")），"
+                + "但 NE 双栈路由/地址/DNS 不随热改变化，完整生效"
+                + "（含 dns.ipv6 同步）须重启隧道"
+            warnings.append(note)
+        }
         var result: [String: Any] = ["applied": applied]
         if let lastSeq = lastSeq {
             result["seq"] = lastSeq
@@ -3039,6 +3269,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if changed { streamRequestIDs.removeValue(forKey: StreamKind.log.rawValue) }
             stateLock.unlock()
             if changed {
+                touchStreamDemand(.log)
                 if let oldLogStream { core.cancelStream(requestID: oldLogStream) }
                 await subscribeStream(.log, generation: gen)
             }
@@ -3190,6 +3421,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func connectionsObject(
         _ request: [String: Any]
     ) async -> [String: Any] {
+        touchStreamDemand(.connection)
         // 连接流没订上（如 apply 前订阅失败）时按需补订，拿到快照再回。
         stateLock.lock()
         let subscribed = streamRequestIDs[StreamKind.connection.rawValue] != nil
@@ -3230,10 +3462,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         for (key, value) in connectionTotals {
             result[key] = value
         }
+        if !recentEnded.isEmpty {
+            result["ended"] = recentEnded
+        }
         return result
     }
 
     private func closeConnection(_ request: [String: Any]) async throws -> [String: Any] {
+        touchStreamDemand(.connection)
         guard let rawID = request["id"], let id = Self.idString(rawID) else {
             throw CommandError("closeConnection 需要 id")
         }
@@ -3243,6 +3479,58 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         )
         removeConnection(id: id)
         return ["closed": 1, "id": rawID]
+    }
+
+    /// 批量关连接：ids 数组一次 connection.close {ids:[…]}（核心
+    /// 口径），不逐条 RPC；无 ids 或 all:true 全关（上游
+    /// closeConnections() 无参=全关同口径）。ids 上限 512，
+    /// 元素须为字符串/数字 id，非法元素整单拒绝不部分执行。
+    private func closeConnections(
+        _ request: [String: Any]
+    ) async throws -> [String: Any] {
+        touchStreamDemand(.connection)
+        let rawIDs = request["ids"] as? [Any]
+        if Self.boolValue(request["all"]) == true || rawIDs == nil {
+            _ = try await core.call(
+                method: "connection.close", params: ["all": true],
+                timeout: 10)
+            stateLock.lock()
+            let count = connectionOrder.count
+            connectionsByID = [:]
+            connectionOrder = []
+            connectionsDropped = 0
+            recentEnded = []
+            stateLock.unlock()
+            return ["closedAll": true, "closed": count]
+        }
+        guard let rawIDs, !rawIDs.isEmpty else {
+            throw CommandError(
+                "closeConnections 需要非空 ids 数组，或 all:true 全关")
+        }
+        guard rawIDs.count <= CacheLimit.connections else {
+            throw CommandError(
+                "closeConnections 单次上限 \(CacheLimit.connections) 个 id，"
+                + "收到 \(rawIDs.count)，请分批")
+        }
+        var ids: [String] = []
+        for raw in rawIDs {
+            guard let id = Self.idString(raw) else {
+                throw CommandError(
+                    "closeConnections ids 元素须为字符串/数字 id")
+            }
+            if !ids.contains(id) { ids.append(id) }
+        }
+        // 原样透传（去重后按字符串键对应回原值，数字 id 不转字符串）。
+        var seen: Set<String> = []
+        let payload: [Any] = rawIDs.filter { raw in
+            guard let id = Self.idString(raw) else { return false }
+            return seen.insert(id).inserted
+        }
+        _ = try await core.call(
+            method: "connection.close", params: ["ids": payload],
+            timeout: 10)
+        for id in ids { removeConnection(id: id) }
+        return ["closed": ids.count, "ids": payload]
     }
 
     // MARK: delay（节点/组延迟测试）
@@ -3314,6 +3602,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         results.sort { $0.index < $1.index }
 
+        for item in results {
+            cacheDelay(name: item.name, value: item.value, url: url)
+        }
         let resultObjects: [[String: Any]] = results.map { item in
             var object: [String: Any] = ["name": item.name, "value": item.value]
             if let error = item.error { object["error"] = error }
@@ -3361,6 +3652,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         // nodes 表：数组 [{name,type}] 或字典 {名:{type}}。
         var nodeTypeByName: [String: String] = [:]
+        var nodeProviderByName: [String: String] = [:]
         var nodeNamesInOrder: [String] = []
         if let nodes = object["nodes"] as? [Any] {
             for item in nodes {
@@ -3370,6 +3662,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     if let nodeType = node["type"] as? String {
                         nodeTypeByName[nodeName] = nodeType
                     }
+                    if let provider = node["provider"] as? String,
+                       !provider.isEmpty {
+                        nodeProviderByName[nodeName] = provider
+                    }
                 } else if let nodeName = item as? String, !nodeName.isEmpty {
                     nodeNamesInOrder.append(nodeName)
                 }
@@ -3377,9 +3673,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         } else if let nodes = object["nodes"] as? [String: Any] {
             for nodeName in nodes.keys.sorted() {
                 nodeNamesInOrder.append(nodeName)
-                if let node = nodes[nodeName] as? [String: Any],
-                   let nodeType = node["type"] as? String {
-                    nodeTypeByName[nodeName] = nodeType
+                if let node = nodes[nodeName] as? [String: Any] {
+                    if let nodeType = node["type"] as? String {
+                        nodeTypeByName[nodeName] = nodeType
+                    }
+                    if let provider = node["provider"] as? String,
+                       !provider.isEmpty {
+                        nodeProviderByName[nodeName] = provider
+                    }
                 }
             }
         }
@@ -3430,10 +3731,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 ?? []
             for item in rawAll {
                 if let memberName = item as? String, !memberName.isEmpty {
-                    members.append([
+                    var entry: [String: Any] = [
                         "name": memberName,
                         "type": nodeTypeByName[memberName] ?? "",
-                    ])
+                    ]
+                    if let provider = nodeProviderByName[memberName] {
+                        entry["provider"] = provider
+                    }
+                    members.append(entry)
                 } else if let member = item as? [String: Any],
                           let memberName = member["name"] as? String, !memberName.isEmpty {
                     var entry: [String: Any] = [
@@ -3443,6 +3748,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     ]
                     if let delay = member["delay"] as? NSNumber {
                         entry["delay"] = delay
+                    }
+                    if let provider = (member["provider"] as? String)
+                        ?? nodeProviderByName[memberName],
+                       !provider.isEmpty {
+                        entry["provider"] = provider
                     }
                     members.append(entry)
                 }
@@ -3458,6 +3768,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if let testUrl = group["testUrl"] as? String, !testUrl.isEmpty {
                 normalizedGroup["testUrl"] = testUrl
             }
+            // GroupInfo 其余字段透传（上游 dto 口径）：hidden/icon/
+            // fixed/expectedStatus/emptyFallback，核心给了才带，
+            // 不编造默认值（hidden 缺失≠false 的判断留给主 App）。
+            for key in ["hidden", "icon", "fixed", "expectedStatus",
+                        "emptyFallback"] {
+                if let value = group[key], !(value is NSNull) {
+                    normalizedGroup[key] = value
+                }
+            }
             normalized.append(normalizedGroup)
         }
 
@@ -3466,8 +3785,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "name": "GLOBAL",
                 "type": "select",
                 "now": "DIRECT",
-                "all": nodeNamesInOrder.map { nodeName in
-                    return ["name": nodeName, "type": nodeTypeByName[nodeName] ?? ""]
+                "all": nodeNamesInOrder.map { nodeName -> [String: Any] in
+                    var entry: [String: Any] = [
+                        "name": nodeName,
+                        "type": nodeTypeByName[nodeName] ?? "",
+                    ]
+                    if let provider = nodeProviderByName[nodeName] {
+                        entry["provider"] = provider
+                    }
+                    return entry
                 },
             ])
         }
@@ -3685,6 +4011,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             status["proxyTraffic"] = latestProxyTraffic
         }
         status["connectionsDropped"] = connectionsDropped
+        status["delaysCached"] = delayOrder.count
+        status["latestLogSeq"] = NSNumber(value: core.latestLogSeq)
         // 流诊断：流量/连接恒 0 时区分订阅失败/无事件/形状对不上。
         var streams: [String: Any] = [:]
         for kind in StreamKind.allCases {

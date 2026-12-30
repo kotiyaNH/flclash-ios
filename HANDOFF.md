@@ -1,5 +1,10 @@
 # HANDOFF
 
+## 2026-12-30 十路迭代第5-9版统一推送（不构建，待真机复验）
+- 本批文件：app-ios/overlay/lib/core/ios_backend.dart、app-ios/overlay/lib/views/ios_access.dart、prototype/Tunnel/PacketTunnelProvider.swift、prototype/Tunnel/ConcordCore.swift、prototype/Shared/ConfigSanitizer.swift、app-ios/tools/apply_overlay.py、app-ios/overlay/ios/Runner/AppDelegate.swift、app-ios/overlay/ios/Runner/SceneDelegate.swift（新）、app-ios/flclash-ios-app.yml.txt、app-ios/README.md，及本 HANDOFF。
+- 验证：docs/selfcheck.py 过 25 / 不过 0 / 警告 3（警告为既有口径：tunnel.geo/tunnel.start 通知名、App/Tunnel 未定义引用粗查白名单缺项）；推送前远端 main head 与上次同步一致，SceneDelegate.swift 远端不存在确认为新文件。
+- 本批不构建、不发 Release；推送触发的 run 由主聊取消。
+
 ## 2026-12-30 功能复刻缺口清单（三路审计，修高影响中）
 - 真可用主干：启停/模式/选节点/测速/流量/连接/日志/用量总量/订阅导入更新/附加规则/patch覆盖/http+file provider内联/备份WebDAV/主题手动色/排序名称。
 - 假（P0修）：preview/validate恒过、providers list/update/sideLoad、inspectRuleSet不下载、dumpRuleSet/updateGeo/clearDnsCache空成功、onlyStatisticsProxy隧道不读、sniffer被settings写死false覆盖、externalController/auth/mixedPort/allowLan/findProcess/minimizeOnExit开关无效、跟随系统色回退固定红、ruleList恒空、validateProxies/Filters恒空、trustInbounds无效、恢复后可能不重应用、geo自动更新被清洗强制关。

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:fl_clash/common/recipe.dart';
 import 'package:fl_clash/common/yaml.dart' as yaml_codec;
 import 'package:fl_clash/enum/enum.dart';
@@ -45,8 +46,15 @@ class IosCoreBackend extends CoreBackend {
   Future<CoreLifecycleResult> start() => _done();
   @override
   Future<CoreLifecycleResult> restart() => _done();
+
+  /// Closing the backend stops the tunnel: leaving a Packet Tunnel
+  /// running after the core is closed would keep routing traffic
+  /// through a config nothing owns anymore.
   @override
-  Future<CoreLifecycleResult> close() => _done();
+  Future<CoreLifecycleResult> close() async {
+    await (api as _IosCoreApi).shutdown();
+    return _done();
+  }
 }
 
 IosCoreBackend? get iosCoreBackend =>
@@ -131,10 +139,15 @@ class _IosCoreApi implements CoreApi {
     return result;
   }
 
-  // No 'sniffing' default: the composed profile's sniffer section is
-  // the truth, and applyConfig derives the tunnel setting from it.
-  // A hard-coded false here used to override every profile.
-  Map<String, Object?> _settingsCache = {'logLevel': 'warning', 'ipv6': true};
+  // Derived from the composed profile at apply time (ipv6, log-level,
+  // sniffer.enable), never hard-coded over it: a fixed ipv6:true /
+  // logLevel here used to override every subscription. ipv6 defaults
+  // to false when the profile does not say; logLevel/sniffing stay
+  // absent so the tunnel keeps its own default. Keys the user set
+  // through patchConfig are remembered and derivation leaves them
+  // alone.
+  Map<String, Object?> _settingsCache = {'ipv6': false};
+  final Set<String> _patchedSettingKeys = {};
 
   // Usage differential accounting. Extension totals are per tunnel run;
   // a take snapshots the delta since the last acked totals into a batch
@@ -218,16 +231,20 @@ class _IosCoreApi implements CoreApi {
   Future<CoreStats> stats({StatsView? view}) async =>
       const CoreStats(rss: 0);
 
+  /// Static truth table, mirroring the local validator's whitelists
+  /// (_proxyTypes/_transports/_ruleTypes/_ssPlugins below) so the UI
+  /// never offers a type apply would then refuse, nor hides one it
+  /// accepts. Empty lists here used to read as "supports nothing".
   @override
-  Future<CapabilitiesInfo> capabilities() async => const CapabilitiesInfo(
+  Future<CapabilitiesInfo> capabilities() async => CapabilitiesInfo(
     implementation: 'concord-ios',
     version: 'ios',
-    proxyTypes: [],
-    transports: [],
-    ruleTypes: [],
-    ssPlugins: [],
-    congestionControllers: [],
-    features: Features(),
+    proxyTypes: _proxyTypes.toList(),
+    transports: _transports.toList(),
+    ruleTypes: _ruleTypes.toList(),
+    ssPlugins: _ssPlugins.toList(),
+    congestionControllers: const ['bbr', 'cubic', 'new_reno'],
+    features: const Features(),
   );
 
   @override
@@ -296,14 +313,28 @@ class _IosCoreApi implements CoreApi {
       );
     }
     final settings = await IosTunnelSettings.load();
-    final result = await _channel.invokeMapMethod<String, Object?>('start', {
-      'configYAML': _yaml,
-      'name': _name,
-      'mode': _mode,
-      'selectedProxies': _selection,
-      'settings': _settingsCache,
-      ...settings,
-    });
+    // A hung extension must not hang the lifecycle queue forever:
+    // start/stop answer within the timeout or fail as unavailable,
+    // and engineStatus re-reads the truth afterwards.
+    final Map<String, Object?>? result;
+    try {
+      result = await _channel
+          .invokeMapMethod<String, Object?>('start', {
+            'configYAML': _yaml,
+            'name': _name,
+            'mode': _mode,
+            'selectedProxies': _selection,
+            'settings': _settingsCache,
+            ...settings,
+          })
+          .timeout(const Duration(seconds: 30));
+    } on TimeoutException {
+      await engineStatus();
+      throw const CoreMethodException(
+        code: 'core_unavailable',
+        message: '隧道开启超时',
+      );
+    }
     if (result?['ok'] != true) {
       throw CoreMethodException(
         code: 'core_unavailable',
@@ -331,6 +362,13 @@ class _IosCoreApi implements CoreApi {
   @override
   Future<void> stopEngine() => _serialized(_stopEngine);
 
+  /// Backend close: stop the tunnel if it is actually running
+  /// (re-read first, the cached flag may be stale after a restart).
+  Future<void> shutdown() => _serialized(() async {
+    await engineStatus();
+    if (_running) await _stopEngine();
+  });
+
   Future<void> _stopEngine() async {
     // Snapshot the run's remaining delta before the totals vanish with
     // the extension; it queues behind any unacked batch.
@@ -340,7 +378,18 @@ class _IosCoreApi implements CoreApi {
         if (!_usageStopped) await _snapshotUsage();
       });
     }
-    final result = await _channel.invokeMapMethod<String, Object?>('stop');
+    final Map<String, Object?>? result;
+    try {
+      result = await _channel
+          .invokeMapMethod<String, Object?>('stop')
+          .timeout(const Duration(seconds: 15));
+    } on TimeoutException {
+      await engineStatus();
+      throw const CoreMethodException(
+        code: 'core_unavailable',
+        message: '隧道停止超时',
+      );
+    }
     if (result?['ok'] != true) {
       throw CoreMethodException(
         code: 'core_unavailable',
@@ -380,6 +429,8 @@ class _IosCoreApi implements CoreApi {
     final prevProviderDefs = _providerDefs;
     final prevRecipeCache = _recipeCache;
     final prevOptionsCache = _optionsCache;
+    final prevDigest = prevYaml.isEmpty ? null : _digestOf(prevYaml);
+    var wasRunning = false;
     try {
       switch (profile) {
         case ComposeProfile(:final recipe):
@@ -393,7 +444,7 @@ class _IosCoreApi implements CoreApi {
           _configCache = composed.config;
           _providerDefs = composed.providers;
           _recipeCache = recipe;
-          _applySnifferSetting(composed.config);
+          _deriveSettings(composed.config);
         case FallbackProfile():
           _yaml =
               'mode: $_mode\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n';
@@ -406,7 +457,7 @@ class _IosCoreApi implements CoreApi {
           };
           _providerDefs = const [];
           _recipeCache = null;
-          _settingsCache = {..._settingsCache}..remove('sniffing');
+          _deriveSettings(_configCache!);
       }
       _selection = Map.of(selection);
       _optionsCache = options;
@@ -414,10 +465,22 @@ class _IosCoreApi implements CoreApi {
         _settingsCache = {..._settingsCache, 'testUrl': options.testUrl};
       }
       await engineStatus();
+      wasRunning = _running;
       if (_running) {
-        // Hot re-apply on iOS means restarting the tunnel with new config.
-        await _stopEngine();
-        await _startEngine();
+        // Same composed config (SHA-256), same mode/selection/
+        // settings: the tunnel already runs exactly this, restarting
+        // would only drop every connection for nothing.
+        final unchanged =
+            prevDigest != null &&
+            prevDigest == _digestOf(_yaml) &&
+            prevMode == _mode &&
+            _deepEquals(prevSelection, _selection) &&
+            _deepEquals(prevSettingsCache, _settingsCache);
+        if (!unchanged) {
+          // Hot re-apply on iOS means restarting the tunnel.
+          await _stopEngine();
+          await _startEngine();
+        }
       }
     } catch (_) {
       _yaml = prevYaml;
@@ -429,22 +492,51 @@ class _IosCoreApi implements CoreApi {
       _providerDefs = prevProviderDefs;
       _recipeCache = prevRecipeCache;
       _optionsCache = prevOptionsCache;
+      // The new config failed after the old tunnel was stopped:
+      // bring the old tunnel back instead of leaving the user with
+      // no tunnel and a config that claims the old profile.
+      if (wasRunning && prevYaml.isNotEmpty) {
+        try {
+          await engineStatus();
+          if (!_running) await _startEngine();
+        } catch (_) {
+          // Restore failed too; the original error is the one to
+          // report, and engineStatus stays truthful about the rest.
+        }
+      }
       rethrow;
     }
     await _persistCache();
     return ConfigApplyResult(digest: _digestOf(_yaml));
   }
 
-  /// The profile's sniffer section (subscription plus the app's
-  /// override patch, already composed) decides the tunnel setting.
-  /// No section means no key, so the tunnel leaves its default.
-  void _applySnifferSetting(Map<String, Object?> config) {
-    final sniffer = config['sniffer'];
-    if (sniffer is Map && sniffer['enable'] is bool) {
-      _settingsCache = {..._settingsCache, 'sniffing': sniffer['enable']};
-    } else {
-      _settingsCache = {..._settingsCache}..remove('sniffing');
+  /// Derives tunnel settings from the composed profile: ipv6 (false
+  /// when the profile does not say), log-level and sniffer.enable
+  /// (absent key when the profile does not say, so the tunnel keeps
+  /// its default). A key the user explicitly patched wins over the
+  /// profile and is not overwritten by derivation.
+  void _deriveSettings(Map<String, Object?> config) {
+    final next = {..._settingsCache};
+    if (!_patchedSettingKeys.contains('ipv6')) {
+      next['ipv6'] = config['ipv6'] == true;
     }
+    if (!_patchedSettingKeys.contains('logLevel')) {
+      final level = config['log-level'];
+      if (level is String && level.isNotEmpty) {
+        next['logLevel'] = level.toLowerCase();
+      } else {
+        next.remove('logLevel');
+      }
+    }
+    if (!_patchedSettingKeys.contains('sniffing')) {
+      final sniffer = config['sniffer'];
+      if (sniffer is Map && sniffer['enable'] is bool) {
+        next['sniffing'] = sniffer['enable'];
+      } else {
+        next.remove('sniffing');
+      }
+    }
+    _settingsCache = next;
   }
 
   /// Composes the profile locally the way the Core would: recipe.patch
@@ -635,6 +727,7 @@ class _IosCoreApi implements CoreApi {
       }
     }
     if (settings.isNotEmpty) {
+      _patchedSettingKeys.addAll(settings.keys);
       final prevCache = _settingsCache;
       _settingsCache = {..._settingsCache, ...settings};
       if (_running) {
@@ -701,7 +794,7 @@ class _IosCoreApi implements CoreApi {
       mode: _mode,
       logLevel: '${_settingsCache['logLevel'] ?? 'warning'}',
       allowLan: _settingsCache['allowLan'] == true,
-      ipv6: _settingsCache['ipv6'] != false,
+      ipv6: _settingsCache['ipv6'] == true,
       mixedPort: _int(_settingsCache['mixedPort']),
       tcpConcurrent: _settingsCache['tcpConcurrent'] != false,
       findProcessMode: 'off',
@@ -764,6 +857,13 @@ class _IosCoreApi implements CoreApi {
     final groups = <GroupInfo>[];
     final nodes = <NodeInfo>[];
     final seenNodes = <String>{};
+    // A nested group is a member, not a node: listing it as a node
+    // makes the UI offer it for delay tests and node actions.
+    final groupNames = <String>{
+      if (groupsRaw is List)
+        for (final g in groupsRaw)
+          if (g is Map && g['name'] != null) '${g['name']}',
+    };
     if (groupsRaw is List) {
       for (final g in groupsRaw) {
         if (g is! Map) continue;
@@ -774,8 +874,19 @@ class _IosCoreApi implements CoreApi {
             if (m is Map && m['name'] != null) {
               final name = '${m['name']}';
               all.add(name);
-              if (seenNodes.add(name)) {
-                nodes.add(NodeInfo(name: name, type: '${m['type'] ?? ''}'));
+              final type = '${m['type'] ?? ''}';
+              if (!groupNames.contains(name) &&
+                  !_groupTypes.contains(type.toLowerCase()) &&
+                  seenNodes.add(name)) {
+                nodes.add(
+                  NodeInfo(
+                    name: name,
+                    type: type,
+                    provider: m['provider'] == null
+                        ? null
+                        : '${m['provider']}',
+                  ),
+                );
               }
               final delay = _memberDelay(m);
               if (delay != null) {
@@ -799,9 +910,9 @@ class _IosCoreApi implements CoreApi {
             now: '${g['now'] ?? ''}',
             all: all,
             testUrl: '${g['testUrl'] ?? ''}',
-            hidden: false,
-            icon: '',
-            emptyFallback: 'DIRECT',
+            hidden: g['hidden'] == true,
+            icon: '${g['icon'] ?? ''}',
+            emptyFallback: '${g['emptyFallback'] ?? g['empty-fallback'] ?? 'DIRECT'}',
           ),
         );
       }
@@ -940,16 +1051,60 @@ class _IosCoreApi implements CoreApi {
     );
   }
 
-  String _groupsSignature(ProxyGroupsDto dto) => [
-    for (final group in dto.groups)
-      '${group.name}\u0000${group.type}\u0000${group.now}\u0000'
-          '${group.all?.join(',')}',
-    for (final node in dto.nodes) 'node:${node.name}',
-  ].join('\n');
+  String _groupSignature(GroupInfo group) =>
+      '${group.type}\u0000${group.now}\u0000${group.all?.join(',')}'
+      '\u0000${group.testUrl}\u0000${group.hidden}\u0000${group.icon}'
+      '\u0000${group.emptyFallback}';
+
+  String _nodeSignature(NodeInfo node) =>
+      '${node.type}\u0000${node.provider}';
+
+  /// Delta between two listings, null when nothing changed. A name
+  /// that moved between group and node is removed and re-listed,
+  /// matching ProxyBook's contract.
+  ProxyDelta? _groupsDelta(ProxyGroupsDto prev, ProxyGroupsDto next) {
+    final prevGroups = {for (final g in prev.groups) g.name: g};
+    final prevNodes = {for (final n in prev.nodes) n.name: n};
+    final nextGroupNames = {for (final g in next.groups) g.name};
+    final nextNodeNames = {for (final n in next.nodes) n.name};
+    final changedGroups = [
+      for (final g in next.groups)
+        if (prevGroups[g.name] == null ||
+            _groupSignature(prevGroups[g.name]!) != _groupSignature(g))
+          g,
+    ];
+    final changedNodes = [
+      for (final n in next.nodes)
+        if (prevNodes[n.name] == null ||
+            _nodeSignature(prevNodes[n.name]!) != _nodeSignature(n))
+          n,
+    ];
+    final removed = <String>[
+      for (final name in prevGroups.keys)
+        if (!nextGroupNames.contains(name)) name,
+      for (final name in prevNodes.keys)
+        if (!nextNodeNames.contains(name) &&
+            !nextGroupNames.contains(name))
+          name,
+    ];
+    final orderChanged = !_deepEquals(prev.order, next.order);
+    if (changedGroups.isEmpty &&
+        changedNodes.isEmpty &&
+        removed.isEmpty &&
+        !orderChanged) {
+      return null;
+    }
+    return ProxyDelta(
+      order: orderChanged ? next.order : null,
+      groups: changedGroups,
+      nodes: changedNodes,
+      removed: removed,
+    );
+  }
 
   @override
   Stream<ProxyUpdate> watchProxies() async* {
-    String? lastSignature;
+    ProxyGroupsDto? last;
     while (true) {
       final map = await _cmdOrNull('proxies');
       var dto = map == null ? null : _groupsFrom(map);
@@ -960,11 +1115,15 @@ class _IosCoreApi implements CoreApi {
         if (offline.groups.isNotEmpty) dto = offline;
       }
       dto ??= const ProxyGroupsDto();
-      final signature = _groupsSignature(dto);
-      if (signature != lastSignature) {
-        lastSignature = signature;
+      if (last == null) {
         yield _IosProxiesReset(dto);
+      } else {
+        // Polls mostly change one group's now: send the delta, not
+        // a full reset that rebuilds the whole proxy page.
+        final delta = _groupsDelta(last, dto);
+        if (delta != null) yield ProxiesChanged(delta);
       }
+      last = dto;
       await Future<void>.delayed(const Duration(seconds: 3));
     }
   }
@@ -1001,15 +1160,33 @@ class _IosCoreApi implements CoreApi {
             );
           }
         }
+        // Pass the extension's changed/seq through when it reports
+        // them; offline (or an extension that does not), changed is
+        // whether the stored selection actually moves. Always
+        // claiming changed:true made no-op selects look effective.
+        final previous = _selection[group];
+        bool? reportedChanged;
+        int? reportedSeq;
         if (_running) {
-          await _cmd('select', {'group': group, 'name': proxy});
+          final resp = await _cmd('select', {'group': group, 'name': proxy});
+          if (resp['changed'] is bool) {
+            reportedChanged = resp['changed'] as bool;
+          }
+          if (resp['seq'] is num) reportedSeq = _int(resp['seq']);
         }
         if (proxy.isEmpty) {
           _selection.remove(group);
         } else {
           _selection[group] = proxy;
         }
-        return (changed: true, seq: ++_seq);
+        final changed =
+            reportedChanged ?? (previous != (proxy.isEmpty ? null : proxy));
+        if (reportedSeq != null && reportedSeq > _seq) {
+          _seq = reportedSeq;
+        } else {
+          _seq++;
+        }
+        return (changed: changed, seq: _seq);
       });
 
   @override
@@ -1039,8 +1216,14 @@ class _IosCoreApi implements CoreApi {
     int? timeout,
     Future<void>? abort,
   }) async {
+    await engineStatus();
     if (!_running) {
-      return DelayResult(name: proxy, url: url ?? '', value: -2);
+      // A fabricated -2 reads as "node unreachable"; the truth is
+      // the tunnel is off and nothing was tested.
+      throw const CoreMethodException(
+        code: 'core_unavailable',
+        message: '隧道未运行，无法测速',
+      );
     }
     final map = await _cmd('delay', {
       'name': proxy,
@@ -1094,15 +1277,35 @@ class _IosCoreApi implements CoreApi {
     try {
       final doc = yaml_codec.loadPlainYaml(text);
       if (doc is Map && doc['proxies'] is List) {
-        return [
+        final proxies = [
           for (final proxy in doc['proxies'] as List)
             if (proxy is Map) _deepCopy(proxy) as JsonMap,
         ];
+        if (proxies.isNotEmpty) return proxies;
       }
     } catch (_) {}
-    final proxies = [
+    var proxies = [
       for (final line in text.split('\n')) ..._decodeLinkLine(line),
     ];
+    if (proxies.isEmpty) {
+      // Whole-subscription base64, possibly line-wrapped: per-line
+      // decoding cannot see it, decode the joined blob once.
+      final decoded = _tryBase64Text(text);
+      if (decoded != null && decoded.contains('://')) {
+        proxies = [
+          for (final line in decoded.split(RegExp(r'[\r\n]+')))
+            ..._decodeLinkLine(line),
+        ];
+      }
+    }
+    if (proxies.isEmpty) {
+      // Garbage in, error out: an empty success would import a
+      // profile with no nodes and call it converted.
+      throw const CoreMethodException(
+        code: 'rejected',
+        message: '订阅内容无法识别（不是 YAML、分享链接或 base64 订阅）',
+      );
+    }
     final taken = <String>{};
     for (final proxy in proxies) {
       var name = '${proxy['name'] ?? ''}'.trim();
@@ -1477,7 +1680,15 @@ class _IosCoreApi implements CoreApi {
           : await _cmdOrNull('traffic');
       final TrafficSample sample;
       if (map == null) {
-        sample = const TrafficSample(up: 0, down: 0, totalUp: 0, totalDown: 0);
+        // No fresh reply (tunnel off / extension silent): rates are
+        // zero and totals keep their last known value instead of
+        // snapping to zero, which read as a counter reset.
+        sample = TrafficSample(
+          up: 0,
+          down: 0,
+          totalUp: last?.totalUp ?? 0,
+          totalDown: last?.totalDown ?? 0,
+        );
       } else if (!onlyProxy || map['onlyProxy'] == true) {
         sample = TrafficSample(
           up: _int(map['up']),
@@ -1533,7 +1744,9 @@ class _IosCoreApi implements CoreApi {
         yield sample;
       }
       await Future<void>.delayed(
-        Duration(milliseconds: intervalMs ?? 1000),
+        Duration(
+          milliseconds: (intervalMs ?? 1000).clamp(200, 60000).toInt(),
+        ),
       );
     }
   }
@@ -1554,6 +1767,7 @@ class _IosCoreApi implements CoreApi {
         'overrides': _providerOverrides,
         'providerUpdatedAt': _providerUpdatedAt,
         'settings': _settingsCache,
+        'patchedSettingKeys': _patchedSettingKeys.toList(),
       });
       if (encoded.length > 3 * 1024 * 1024) return;
       final prefs = await SharedPreferences.getInstance();
@@ -1618,7 +1832,12 @@ class _IosCoreApi implements CoreApi {
           ...(_deepCopy(map['settings']) as Map<String, Object?>),
         };
       }
-      if (_configCache != null) _applySnifferSetting(_configCache!);
+      if (map['patchedSettingKeys'] is List) {
+        _patchedSettingKeys.addAll(
+          (map['patchedSettingKeys'] as List).map((e) => '$e'),
+        );
+      }
+      if (_configCache != null) _deriveSettings(_configCache!);
     } catch (_) {}
   }
 
@@ -2389,13 +2608,30 @@ class _IosCoreApi implements CoreApi {
 
   @override
   Future<void> closeConnections({List<int>? ids}) async {
+    // Re-read running state first: the cached flag goes stale when
+    // the tunnel was started/stopped outside this backend.
+    await engineStatus();
     if (!_running) return;
     if (ids == null) {
       await _cmd('closeAllConnections');
-    } else {
-      for (final id in ids) {
+      return;
+    }
+    // One stale id must not abort the rest of the batch.
+    var failed = 0;
+    for (final id in ids) {
+      try {
         await _cmd('closeConnection', {'id': id});
+      } catch (_) {
+        failed++;
       }
+    }
+    if (failed > 0) {
+      throw CoreMethodException(
+        code: 'rejected',
+        message: failed == ids.length
+            ? '连接关闭失败（隧道未确认）'
+            : '$failed 条连接关闭失败，其余已关闭',
+      );
     }
   }
 
@@ -3300,6 +3536,18 @@ _Authority? _parseAuthority(String authority) {
 bool _truthy(String? value) =>
     value != null && const {'1', 'true', 'yes'}.contains(value.toLowerCase());
 
+/// Splits raw userinfo on the first ':' BEFORE percent-decoding:
+/// decoding first turns an encoded %3A inside a password into a
+/// separator and silently truncates it.
+(String, String?) _splitUserinfo(String rawUser) {
+  final colon = rawUser.indexOf(':');
+  if (colon < 0) return (_decodeSafe(rawUser), null);
+  return (
+    _decodeSafe(rawUser.substring(0, colon)),
+    _decodeSafe(rawUser.substring(colon + 1)),
+  );
+}
+
 void _setTransport(JsonMap proxy, String? network, Map<String, String> query) {
   final host = query['host'];
   final path = query['path'];
@@ -3382,8 +3630,12 @@ JsonMap? _parseSs(String authority, Map<String, String> query, String name) {
     final parsed = _parseAuthority(authority);
     if (parsed == null) return null;
     auth = parsed;
-    final user = _decodeSafe(parsed.user);
-    credentials = user.contains(':') ? user : _tryBase64Text(user) ?? '';
+    if (parsed.user.contains(':')) {
+      final (cipher, password) = _splitUserinfo(parsed.user);
+      credentials = '$cipher:$password';
+    } else {
+      credentials = _tryBase64Text(_decodeSafe(parsed.user)) ?? '';
+    }
   } else {
     final decoded = _tryBase64Authority(authority);
     if (decoded == null) return null;
@@ -3556,6 +3808,15 @@ JsonMap? _parseTrojan(
   final proxy = _baseProxy(name, 'trojan', auth)
     ..['password'] = _decodeSafe(auth.user);
   _setTlsFields(proxy, query, sniKey: 'sni');
+  if (query['security'] == 'reality') {
+    final publicKey = query['pbk'];
+    if (publicKey == null || publicKey.isEmpty) return null;
+    proxy['reality-opts'] = {
+      'public-key': publicKey,
+      if (query['sid'] != null && query['sid']!.isNotEmpty)
+        'short-id': query['sid'],
+    };
+  }
   _setTransport(proxy, query['type'], query);
   return proxy;
 }
@@ -3567,6 +3828,9 @@ JsonMap? _parseHysteria2(
 ) {
   final auth = _parseAuthority(authority);
   if (auth == null) return null;
+  // Realm rendezvous has no agreed link form here; guessing one
+  // would produce a node that silently connects elsewhere.
+  if (query.keys.any((key) => key.startsWith('realm'))) return null;
   final password = auth.user.isNotEmpty
       ? _decodeSafe(auth.user)
       : query['auth'] ?? '';
@@ -3611,12 +3875,11 @@ JsonMap? _parseAnytls(
 JsonMap? _parseTuic(String authority, Map<String, String> query, String name) {
   final auth = _parseAuthority(authority);
   if (auth == null) return null;
-  final user = _decodeSafe(auth.user);
-  final colon = user.indexOf(':');
-  if (colon <= 0) return null;
+  final (uuid, password) = _splitUserinfo(auth.user);
+  if (uuid.isEmpty || password == null) return null;
   final proxy = _baseProxy(name, 'tuic', auth)
-    ..['uuid'] = user.substring(0, colon)
-    ..['password'] = user.substring(colon + 1);
+    ..['uuid'] = uuid
+    ..['password'] = password;
   final congestion = query['congestion_control'] ?? query['congestion-controller'];
   if (congestion != null) proxy['congestion-controller'] = congestion;
   final relay = query['udp_relay_mode'] ?? query['udp-relay-mode'];
@@ -3641,16 +3904,109 @@ JsonMap? _parseUserPasswordProxy(
   if (auth == null) return null;
   final proxy = _baseProxy(name, type, auth);
   if (auth.user.isNotEmpty) {
-    final user = _decodeSafe(auth.user);
-    final colon = user.indexOf(':');
-    if (colon >= 0) {
-      proxy['username'] = user.substring(0, colon);
-      proxy['password'] = user.substring(colon + 1);
-    } else {
-      proxy['username'] = user;
-    }
+    final (username, password) = _splitUserinfo(auth.user);
+    proxy['username'] = username;
+    if (password != null) proxy['password'] = password;
   }
   if (tls) proxy['tls'] = true;
+  return proxy;
+}
+
+JsonMap? _parseHysteria(
+  String authority,
+  Map<String, String> query,
+  String name,
+) {
+  final auth = _parseAuthority(authority);
+  if (auth == null) return null;
+  final authStr = query['auth'] ??
+      (auth.user.isNotEmpty ? _decodeSafe(auth.user) : '');
+  if (authStr.isEmpty) return null;
+  final proxy = _baseProxy(name, 'hysteria', auth)..['auth-str'] = authStr;
+  final ports = query['mport'] ?? auth.ports;
+  if (ports != null && ports.isNotEmpty) proxy['ports'] = ports;
+  if (query['obfs'] != null) proxy['obfs'] = query['obfs'];
+  if (query['protocol'] != null) proxy['protocol'] = query['protocol'];
+  final up = query['up'] ?? query['upmbps'];
+  if (up != null) proxy['up'] = up.contains(' ') ? up : '$up Mbps';
+  final down = query['down'] ?? query['downmbps'];
+  if (down != null) proxy['down'] = down.contains(' ') ? down : '$down Mbps';
+  final hopInterval = int.tryParse(query['hop-interval'] ?? '');
+  if (hopInterval != null) proxy['hop-interval'] = hopInterval;
+  _setTlsFields(proxy, query, sniKey: 'sni');
+  return proxy;
+}
+
+/// ssr://base64(server:port:protocol:cipher:obfs:base64(password)
+///   /?obfsparam=base64&protoparam=base64&remarks=base64)
+JsonMap? _parseSsr(String authority, Map<String, String> query, String name) {
+  final decoded = _tryBase64Authority(authority);
+  if (decoded == null) return null;
+  final mainEnd = decoded.indexOf('/?');
+  final main = mainEnd < 0 ? decoded : decoded.substring(0, mainEnd);
+  final params = mainEnd < 0
+      ? const <String, String>{}
+      : _parseQuery(decoded.substring(mainEnd + 2));
+  // server may be IPv6 without brackets in ssr links: split from
+  // the right, the last five fields are fixed.
+  final parts = main.split(':');
+  if (parts.length < 6) return null;
+  final password = _tryBase64Text(parts.last);
+  final obfs = parts[parts.length - 2];
+  final cipher = parts[parts.length - 3];
+  final protocol = parts[parts.length - 4];
+  final port = int.tryParse(parts[parts.length - 5]);
+  final server = parts.sublist(0, parts.length - 5).join(':');
+  if (server.isEmpty ||
+      port == null ||
+      port < 1 ||
+      port > 65535 ||
+      cipher.isEmpty ||
+      password == null ||
+      password.isEmpty) {
+    return null;
+  }
+  String? param(String key) {
+    final value = params[key];
+    return value == null ? null : _tryBase64Text(value);
+  }
+
+  final remarks = param('remarks');
+  return {
+    'name': name.isNotEmpty ? name : (remarks ?? ''),
+    'type': 'ssr',
+    'server': server,
+    'port': port,
+    'cipher': cipher,
+    'password': password,
+    'protocol': protocol,
+    'obfs': obfs,
+    if (param('protoparam') != null) 'protocol-param': param('protoparam'),
+    if (param('obfsparam') != null) 'obfs-param': param('obfsparam'),
+  };
+}
+
+JsonMap? _parseMieru(String authority, Map<String, String> query, String name) {
+  final auth = _parseAuthority(authority);
+  if (auth == null) return null;
+  final (username, password) = _splitUserinfo(auth.user);
+  if (username.isEmpty || password == null || password.isEmpty) return null;
+  final proxy = _baseProxy(name, 'mieru', auth)
+    ..['username'] = username
+    ..['password'] = password;
+  final transport = query['transport'];
+  if (transport != null && transport.isNotEmpty) {
+    proxy['transport'] = transport.toUpperCase();
+  }
+  for (final key in const [
+    'multiplexing',
+    'handshake-mode',
+    'traffic-pattern',
+    'port-range',
+  ]) {
+    final value = query[key];
+    if (value != null && value.isNotEmpty) proxy[key] = value;
+  }
   return proxy;
 }
 
@@ -3677,9 +4033,13 @@ JsonMap? _parseLink(String link) {
     'vless' => _parseVless(rest, query, name),
     'trojan' => _parseTrojan(rest, query, name),
     'hysteria2' || 'hy2' => _parseHysteria2(rest, query, name),
+    'hysteria' || 'hy' => _parseHysteria(rest, query, name),
+    'ssr' => _parseSsr(rest, query, name),
+    'mierus' || 'mieru' => _parseMieru(rest, query, name),
     'anytls' => _parseAnytls(rest, query, name),
     'tuic' => _parseTuic(rest, query, name),
-    'socks5' || 'socks' => _parseUserPasswordProxy('socks5', rest, name),
+    'socks5' || 'socks5h' || 'socks' =>
+      _parseUserPasswordProxy('socks5', rest, name),
     'http' => _parseUserPasswordProxy('http', rest, name),
     'https' => _parseUserPasswordProxy('http', rest, name, tls: true),
     _ => null,
@@ -3842,6 +4202,11 @@ String _encodeVless(JsonMap proxy) {
   final uuid = _str(proxy, 'uuid');
   if (hostPort == null || uuid == null) return '';
   final reality = proxy['reality-opts'];
+  if (reality is Map &&
+      (reality['public-key'] == null ||
+          '${reality['public-key']}'.isEmpty)) {
+    return '';
+  }
   final security = reality is Map
       ? 'reality'
       : (proxy['tls'] == true ? 'tls' : 'none');
@@ -3867,8 +4232,18 @@ String _encodeTrojan(JsonMap proxy) {
   final hostPort = _hostPort(proxy);
   final password = _str(proxy, 'password');
   if (hostPort == null || password == null) return '';
+  final reality = proxy['reality-opts'];
+  if (reality is Map &&
+      (reality['public-key'] == null ||
+          '${reality['public-key']}'.isEmpty)) {
+    return '';
+  }
   final query = _queryString({
     ..._transportQuery(proxy),
+    if (reality is Map) 'security': 'reality',
+    if (reality is Map) 'pbk': '${reality['public-key']}',
+    if (reality is Map && reality['short-id'] != null)
+      'sid': '${reality['short-id']}',
     'sni': _str(proxy, 'sni') ?? _str(proxy, 'servername'),
     'fp': _str(proxy, 'client-fingerprint'),
     'alpn': _alpnText(proxy),
@@ -3906,6 +4281,9 @@ String _encodeVmess(JsonMap proxy) {
 }
 
 String _encodeHysteria2(JsonMap proxy) {
+  // Realm rendezvous: no agreed link form, do not guess one.
+  final realm = proxy['realm-opts'];
+  if (realm is Map && realm.isNotEmpty) return '';
   final hostPort = _hostPort(proxy);
   final password = _str(proxy, 'password');
   if (hostPort == null || password == null) return '';
@@ -3975,6 +4353,72 @@ String _encodeUserPasswordProxy(String scheme, JsonMap proxy) {
   return '$scheme://$userinfo$hostPort${_fragment(proxy)}';
 }
 
+String _encodeHysteria(JsonMap proxy) {
+  final hostPort = _hostPort(proxy);
+  final authStr = _str(proxy, 'auth-str') ?? _str(proxy, 'auth');
+  if (hostPort == null || authStr == null) return '';
+  String? mbps(String key) {
+    final value = _str(proxy, key);
+    if (value == null) return null;
+    final match = RegExp(r'^([\d.]+)').firstMatch(value);
+    return match?.group(1);
+  }
+
+  final query = _queryString({
+    'auth': authStr,
+    'insecure': proxy['skip-cert-verify'] == true ? '1' : null,
+    'peer': _str(proxy, 'sni'),
+    'obfs': _str(proxy, 'obfs'),
+    'protocol': _str(proxy, 'protocol'),
+    'upmbps': mbps('up'),
+    'downmbps': mbps('down'),
+    'alpn': _alpnText(proxy),
+    'mport': _str(proxy, 'ports'),
+    'hop-interval': _str(proxy, 'hop-interval'),
+  });
+  return 'hysteria://$hostPort$query${_fragment(proxy)}';
+}
+
+String _encodeSsr(JsonMap proxy) {
+  final server = _str(proxy, 'server');
+  final port = _intValue(proxy['port']);
+  final cipher = _str(proxy, 'cipher');
+  final password = _str(proxy, 'password');
+  if (server == null || port == null || cipher == null || password == null) {
+    return '';
+  }
+  String b64(String value) =>
+      base64Url.encode(utf8.encode(value)).replaceAll('=', '');
+  final params = <String>[
+    if (_str(proxy, 'obfs-param') != null)
+      'obfsparam=${b64(_str(proxy, 'obfs-param')!)}',
+    if (_str(proxy, 'protocol-param') != null)
+      'protoparam=${b64(_str(proxy, 'protocol-param')!)}',
+    if (_str(proxy, 'name') != null) 'remarks=${b64(_str(proxy, 'name')!)}',
+  ];
+  final main =
+      '$server:$port:${_str(proxy, 'protocol') ?? 'origin'}:$cipher:'
+      '${_str(proxy, 'obfs') ?? 'plain'}:${b64(password)}'
+      '${params.isEmpty ? '' : '/?${params.join('&')}'}';
+  return 'ssr://${b64(main)}';
+}
+
+String _encodeMieru(JsonMap proxy) {
+  final hostPort = _hostPort(proxy);
+  final username = _str(proxy, 'username');
+  final password = _str(proxy, 'password');
+  if (hostPort == null || username == null || password == null) return '';
+  final query = _queryString({
+    'transport': _str(proxy, 'transport'),
+    'multiplexing': _str(proxy, 'multiplexing'),
+    'handshake-mode': _str(proxy, 'handshake-mode'),
+    'traffic-pattern': _str(proxy, 'traffic-pattern'),
+    'port-range': _str(proxy, 'port-range'),
+  });
+  return 'mierus://${Uri.encodeComponent(username)}:'
+      '${Uri.encodeComponent(password)}@$hostPort$query${_fragment(proxy)}';
+}
+
 String _encodeLink(JsonMap proxy) {
   try {
     return switch ('${proxy['type']}') {
@@ -3983,6 +4427,9 @@ String _encodeLink(JsonMap proxy) {
       'trojan' => _encodeTrojan(proxy),
       'vmess' => _encodeVmess(proxy),
       'hysteria2' => _encodeHysteria2(proxy),
+      'hysteria' => _encodeHysteria(proxy),
+      'ssr' => _encodeSsr(proxy),
+      'mieru' => _encodeMieru(proxy),
       'anytls' => _encodeAnytls(proxy),
       'tuic' => _encodeTuic(proxy),
       'socks5' => _encodeUserPasswordProxy('socks5', proxy),
@@ -3997,14 +4444,10 @@ String _encodeLink(JsonMap proxy) {
   }
 }
 
-String _digestOf(String text) {
-  var hash = 0xcbf29ce484222325;
-  for (final unit in utf8.encode(text)) {
-    hash ^= unit;
-    hash *= 0x100000001b3;
-  }
-  return hash.toUnsigned(64).toRadixString(16).padLeft(16, '0');
-}
+/// SHA-256 of the composed YAML: apply/preview digests must match
+/// what any other tool computes over the same bytes, and the
+/// same-hash restart skip must not collide on a weak hash.
+String _digestOf(String text) => sha256.convert(utf8.encode(text)).toString();
 
 bool _isMrsBytes(List<int> bytes) =>
     bytes.length >= 4 &&
@@ -4128,6 +4571,16 @@ const _proxyTypes = {
   'rematch', 'pass', 'relay',
 };
 
+/// Transports the validator accepts; capabilities() reports the
+/// same set, one source for both.
+const _transports = {
+  'tcp', 'ws', 'grpc', 'h2', 'http', 'xhttp', 'splithttp',
+  'httpupgrade', 'kcp', 'quic',
+};
+
+/// SS plugins the link codec and validator handle.
+const _ssPlugins = {'obfs', 'v2ray-plugin', 'shadow-tls'};
+
 const _noServerTypes = {
   'direct', 'dns', 'reject', 'rematch', 'pass', 'wireguard', 'zerotier',
   'easytier',
@@ -4191,10 +4644,7 @@ String? _proxyIssue(JsonMap proxy) {
   }
   final network = proxy['network'];
   if (network != null &&
-      !const {
-        'tcp', 'ws', 'grpc', 'h2', 'http', 'xhttp', 'splithttp',
-        'httpupgrade', 'kcp', 'quic',
-      }.contains('$network'.toLowerCase())) {
+      !_transports.contains('$network'.toLowerCase())) {
     return '节点「$name」传输类型「$network」不受支持';
   }
   final reality = proxy['reality-opts'];
@@ -4229,6 +4679,17 @@ void _validateComposed(Map<String, Object?> config) {
   Never fail(String message) =>
       throw CoreMethodException(code: 'rejected', message: '配置校验失败：$message');
 
+  // A map with none of the profile sections is garbage that parsed
+  // as YAML, not a profile: preview/apply must refuse it instead
+  // of reporting an empty-but-healthy config.
+  if (!const [
+    'proxies',
+    'proxy-groups',
+    'proxy-providers',
+    'rules',
+  ].any(config.containsKey)) {
+    fail('不是有效的代理配置（缺少 proxies/proxy-groups/rules）');
+  }
   for (final section in const ['dns', 'sniffer', 'tun', 'ntp']) {
     final value = config[section];
     if (value != null && value is! Map) fail('$section 不是映射');

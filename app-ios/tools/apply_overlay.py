@@ -165,6 +165,35 @@ def ios_plist_and_icon():
         "NSLocationWhenInUseUsageDescription":
             "FlClash 需要定位权限检测当前 Wi-Fi 名称，用于连接状态判断",
         "FlutterDeepLinkingEnabled": False,
+        # Localizations the Dart side actually ships (arb/ + l10n.dart
+        # supportedLocales). Without this iOS treats the app as
+        # English-only: system dialogs, shortcut labels and the
+        # per-app language setting in Settings never localize.
+        "CFBundleLocalizations": ["en", "es", "fr", "ja", "ko", "ru", "zh"],
+        # Open config files from Files/other apps ("用 FlClash 打开").
+        # SceneDelegate forwards the file URL to AppDelegate, which
+        # copies it into the container and hands Dart a local-path
+        # install-config link. In-place opening stays off so the copy
+        # we import is ours to keep.
+        "LSSupportsOpeningDocumentsInPlace": False,
+        "CFBundleDocumentTypes": [
+            {
+                "CFBundleTypeName": "Clash 配置文件",
+                "CFBundleTypeRole": "Viewer",
+                "LSHandlerRank": "Alternate",
+                "LSItemContentTypes": ["com.lalve.flclash.config"],
+            },
+        ],
+        "UTImportedTypeDeclarations": [
+            {
+                "UTTypeIdentifier": "com.lalve.flclash.config",
+                "UTTypeDescription": "Clash 配置文件",
+                "UTTypeConformsTo": ["public.data", "public.text"],
+                "UTTypeTagSpecification": {
+                    "public.filename-extension": ["yaml", "yml"],
+                },
+            },
+        ],
         # Static home-screen quick actions, shown before first launch;
         # AppDelegate replaces them with dynamic items (localized labels
         # + live status) once the app has run. Types must match
@@ -227,53 +256,26 @@ def ios_plist_and_icon():
     }, indent=2) + "\n")
     print(f"patched {iconset} (Icon-1024.png from assets/images/icon.png)")
 
-    # Quick actions under the UIScene template are delivered to the
-    # scene delegate, not the app delegate: forward both the cold-launch
-    # item (connectionOptions) and warm performActionFor to AppDelegate.
+    # Quick actions and deep links under the UIScene template are
+    # delivered to the scene delegate, not the app delegate. The
+    # overlay ships its own SceneDelegate.swift (forwarding both);
+    # the workflow copies it over the template before this step.
+    # Assert the hooks instead of patching the template in place, so
+    # a template change cannot silently drop the forwarding.
     scene = root / "ios/Runner/SceneDelegate.swift"
     if not scene.exists():
-        print(f"FAILED: {scene} missing; flutter create template changed")
+        print(f"FAILED: {scene} missing; copy overlay SceneDelegate first")
         return 1
     text = scene.read_text()
-    anchor = "class SceneDelegate: FlutterSceneDelegate {"
-    if anchor not in text:
-        print(f"FAILED: SceneDelegate anchor not found in {scene}:\n{text}")
-        return 1
-    if "handleShortcut" not in text:
-        scene.write_text(text.replace(anchor, anchor + """
-  override func scene(
-    _ scene: UIScene,
-    willConnectTo session: UISceneSession,
-    options connectionOptions: UIScene.ConnectionOptions
-  ) {
-    super.scene(scene, willConnectTo: session, options: connectionOptions)
-    if let item = connectionOptions.shortcutItem,
-       let delegate = UIApplication.shared.delegate as? AppDelegate {
-      delegate.handleShortcut(item)
-    }
-  }
-
-  override func windowScene(
-    _ windowScene: UIWindowScene,
-    performActionFor shortcutItem: UIApplicationShortcutItem,
-    completionHandler: @escaping (Bool) -> Void
-  ) {
-    if let delegate = UIApplication.shared.delegate as? AppDelegate {
-      delegate.handleShortcut(shortcutItem)
-    }
-    // FlutterSceneDelegate forwards to plugins and calls the handler.
-    super.windowScene(
-      windowScene, performActionFor: shortcutItem,
-      completionHandler: completionHandler)
-  }
-
-  override func sceneDidBecomeActive(_ scene: UIScene) {
-    super.sceneDidBecomeActive(scene)
-    // applicationDidBecomeActive is not called under UIScene.
-    (UIApplication.shared.delegate as? AppDelegate)?.refreshShortcuts()
-  }
-""", 1))
-        print(f"patched {scene} (quick action forwarding)")
+    for hook in ("class SceneDelegate: FlutterSceneDelegate",
+                 "openURLContexts", "handleIncomingLink",
+                 "performActionFor", "handleShortcut",
+                 "connectionOptions.shortcutItem",
+                 "connectionOptions.urlContexts"):
+        if hook not in text:
+            print(f"FAILED: SceneDelegate missing forwarding hook: {hook}")
+            return 1
+    print(f"verified {scene} (shortcut + deep-link forwarding)")
     return 0
 
 
@@ -302,9 +304,18 @@ edit("pubspec.yaml", "    native:\n      build_assets: true",
 edit("lib/common/system.dart",
      "  bool get isAndroid => Platform.isAndroid;",
      "  bool get isAndroid => Platform.isAndroid;\n\n  bool get isIOS => Platform.isIOS;")
+# Real iOS major version, not a constant: the Rust native
+# osMajorVersion() is not in the iOS package, and a hardcoded 17 would
+# lie to core.init/version gates on every newer system.
+# Platform.operatingSystemVersion looks like "Version 26.2 (Build ...)".
 edit("lib/common/system.dart",
      "    if (isAndroid) {\n      final info = await androidDevice();",
-     "    if (isIOS) {\n      return 17;\n    }\n    if (isAndroid) {\n      final info = await androidDevice();")
+     "    if (isIOS) {\n"
+     "      final match = RegExp(r'(\\d+)')\n"
+     "          .firstMatch(Platform.operatingSystemVersion);\n"
+     "      return int.tryParse(match?.group(1) ?? '') ?? 17;\n"
+     "    }\n"
+     "    if (isAndroid) {\n      final info = await androidDevice();")
 
 # main: RustLib is not built for iOS.
 edit("lib/main.dart", "        await RustLib.init();",
@@ -404,7 +415,11 @@ class _IosWifiSsidHost implements WifiSsidHost {
 """)
 print("patched lib/plugins/wifi_ssid.dart (IosWifiSsidHost)")
 
-# Never silently exit(0) on first frame: log and retry attach next frame.
+# Never silently exit(0) on first frame, and never let an attach
+# failure take the rest of startup down with it: on iOS log, retry
+# attach once, and still run the profile auto-update timer, link
+# listener and shortcut init below (a thrown attach used to skip all
+# three, leaving deep links dead for the whole session).
 edit("lib/application.dart",
      "      if (globalState.navigatorKey.currentContext != null) {\n"
      "        await bootstrap.attach();\n"
@@ -412,11 +427,25 @@ edit("lib/application.dart",
      "        exit(0);\n"
      "      }",
      "      if (globalState.navigatorKey.currentContext != null) {\n"
-     "        await bootstrap.attach();\n"
+     "        try {\n"
+     "          await bootstrap.attach();\n"
+     "        } catch (error) {\n"
+     "          if (!Platform.isIOS) rethrow;\n"
+     "          commonPrint.log('attach failed, retrying once: $error');\n"
+     "          try {\n"
+     "            await bootstrap.attach();\n"
+     "          } catch (retryError) {\n"
+     "            commonPrint.log('attach retry failed: $retryError');\n"
+     "          }\n"
+     "        }\n"
      "      } else if (Platform.isIOS) {\n"
      "        commonPrint.log('navigator not mounted on first frame, retrying attach');\n"
      "        WidgetsBinding.instance.addPostFrameCallback((_) async {\n"
-     "          await bootstrap.attach();\n"
+     "          try {\n"
+     "            await bootstrap.attach();\n"
+     "          } catch (error) {\n"
+     "            commonPrint.log('attach retry failed: $error');\n"
+     "          }\n"
      "        });\n"
      "      } else {\n"
      "        exit(0);\n"
@@ -806,6 +835,253 @@ edit("lib/pages/editor.dart",
      "                          readOnly: readOnly || _saving,\n"
      "                        )\n"
      "                      : EditorView(")
+
+# ---------------------------------------------------------------------------
+# Batch C: high-impact gaps, deduped against earlier batches (shortcuts,
+# fonts, accent color, app-channel enable, inbound/about/network hiding
+# above are already landed and are not repeated here).
+# ---------------------------------------------------------------------------
+
+# Corrupt preferences: upstream deletes the file then handleExit()s.
+# iOS cannot exit, so that path fell through into a half-initialized
+# start with no explanation. Say what happened and continue on the
+# in-memory defaults; the next save rewrites a clean file.
+edit("lib/bootstrap.dart",
+     "  Future<void> _handleFailedPreference() async {\n"
+     "    if (await preferences.isInit) return;",
+     "  Future<void> _handleFailedPreference() async {\n"
+     "    if (await preferences.isInit) return;\n"
+     "    if (Platform.isIOS) {\n"
+     "      await dialogs.showMessage(\n"
+     "        title: currentAppLocalizations.tip,\n"
+     "        message: const TextSpan(\n"
+     "          text: '偏好设置已损坏，无法读取。本次将以默认设置继续运行，'\n"
+     "              '原有设置（不含配置文件与订阅）不会恢复；'\n"
+     "              '之后保存的设置会写入新的偏好文件。',\n"
+     "        ),\n"
+     "      );\n"
+     "      return;\n"
+     "    }")
+
+# Skip the upstream update check on iOS: sideloaded builds have no
+# in-app update channel (the About entry is already hidden above), so
+# the startup check only burned a GitHub request and could surface an
+# update prompt whose download path cannot install anything.
+edit("lib/bootstrap.dart",
+     "    unawaited(_container.read(updateActionProvider.notifier).checkUpdate());",
+     "    if (!Platform.isIOS) {\n"
+     "      unawaited(_container.read(updateActionProvider.notifier).checkUpdate());\n"
+     "    }")
+
+# InitError screen on iOS: the Exit button cannot exit (system.exit is
+# Android-only, window is null), and clear-data-then-exit left a dead
+# spinner. Hide Exit, and after clearing say to close the app manually.
+edit("lib/pages/error.dart",
+     "import 'dart:async';",
+     "import 'dart:async';\nimport 'dart:io' show Platform;")
+edit("lib/pages/error.dart",
+     "    await widget.onExit();\n  }\n\n  Future<void> _exit() async {",
+     "    if (Platform.isIOS) {\n"
+     "      if (!mounted) return;\n"
+     "      setState(() {\n"
+     "        _isExiting = false;\n"
+     "      });\n"
+     "      _showNotice('数据已清除，请手动关闭应用后重新打开');\n"
+     "      return;\n"
+     "    }\n"
+     "    await widget.onExit();\n  }\n\n  Future<void> _exit() async {")
+edit("lib/pages/error.dart",
+     "                ElasticButton(\n"
+     "                  child: FilledButton(\n"
+     "                    onPressed: _isExiting ? null : _exit,",
+     "                if (!Platform.isIOS)\n"
+     "                  ElasticButton(\n"
+     "                    child: FilledButton(\n"
+     "                      onPressed: _isExiting ? null : _exit,")
+
+# findProxy on iOS must be DIRECT: the app's own HTTP already rides the
+# system tunnel, and the mixed-port listener it would proxy through is
+# stripped in the extension, so PROXY localhost:<mixedPort> only broke
+# subscription/resource fetches while the tunnel was up.
+edit("lib/providers/http.dart",
+     "  static String findProxyFor(ProviderContainer container, Uri url) {\n"
+     "    final read = container.read;",
+     "  static String findProxyFor(ProviderContainer container, Uri url) {\n"
+     "    if (Platform.isIOS) return 'DIRECT';\n"
+     "    final read = container.read;")
+
+# General page dead item: append-system-dns appends system://, which in
+# the tunnel points back at the core's own DNS (loop). Hide on iOS;
+# the value stays in config for other platforms.
+edit("lib/views/config/general.dart",
+     "      ConfigToggleItem(\n"
+     "        key: const ValueKey(#appendSystemDns),",
+     "      if (!system.isIOS)\n"
+     "        ConfigToggleItem(\n"
+     "          key: const ValueKey(#appendSystemDns),")
+
+# DNS page subset on iOS: the tunnel deletes dns.listen, has no system
+# hosts file, and (unless dnsMode=off in the exclude/DNS page) pins
+# enable/enhanced-mode/respect-rules itself. Showing those keys only
+# promises edits that never take effect; the rest of the DNS override
+# (nameservers, fake-ip filter, fallback...) still applies.
+edit("lib/views/config/dns.dart",
+     "  List<DnsOverrideKey> get values =>\n"
+     "      keys == null ? DnsOverrideKey.values : [...?keys];",
+     "  List<DnsOverrideKey> get values {\n"
+     "    final all = keys == null ? DnsOverrideKey.values : [...?keys];\n"
+     "    if (!system.isIOS) return all;\n"
+     "    const deadOnIos = {\n"
+     "      DnsOverrideKey.enable,\n"
+     "      DnsOverrideKey.listen,\n"
+     "      DnsOverrideKey.listenRoutingMark,\n"
+     "      DnsOverrideKey.useSystemHosts,\n"
+     "      DnsOverrideKey.enhancedMode,\n"
+     "      DnsOverrideKey.respectRules,\n"
+     "    };\n"
+     "    return [\n"
+     "      for (final key in all)\n"
+     "        if (!deadOnIos.contains(key)) key,\n"
+     "    ];\n"
+     "  }")
+
+# Geo update failure must reach the user: the iOS backend throws with
+# an explicit message when the extension cannot update, but the
+# fire-and-forget onSync dropped it as an unhandled async error.
+edit("lib/views/resources.dart",
+     "        onSync: () => ref\n"
+     "            .read(geoResourceActionProvider.notifier)\n"
+     "            .updateGeoResource(type),",
+     "        onSync: () async {\n"
+     "          try {\n"
+     "            await ref\n"
+     "                .read(geoResourceActionProvider.notifier)\n"
+     "                .updateGeoResource(type);\n"
+     "          } catch (error) {\n"
+     "            dialogs.showBanner('$error', level: BannerLevel.error);\n"
+     "          }\n"
+     "        },")
+
+# Status bar follows the theme on iOS too (was Android-only, so a dark
+# theme kept dark status-bar icons on a dark background).
+# statusBarBrightness is the iOS knob; icon brightness covers Android.
+edit("lib/manager/theme_manager.dart",
+     "    if (!system.isAndroid) {\n      return child;\n    }",
+     "    if (!system.isAndroid && !system.isIOS) {\n      return child;\n    }")
+edit("lib/manager/theme_manager.dart",
+     "            statusBarIconBrightness: iconBrightness,",
+     "            statusBarIconBrightness: iconBrightness,\n"
+     "            statusBarBrightness: brightness,")
+
+# Backup carries the iOS tunnel settings (exclude routes/domains, DNS
+# mode, MTU, kill switch live in SharedPreferences, outside Config):
+# without this a restore silently reset them. Keys must match
+# ios_backend.dart. Restore writes them back before the next start.
+edit("lib/providers/action.dart",
+     "import 'package:riverpod_annotation/riverpod_annotation.dart';",
+     "import 'package:riverpod_annotation/riverpod_annotation.dart';\n"
+     "import 'package:shared_preferences/shared_preferences.dart';")
+edit("lib/providers/actions/backup.dart",
+     "    configMap['version'] = await preferences.getVersion();",
+     "    configMap['version'] = await preferences.getVersion();\n"
+     "    if (system.isIOS) {\n"
+     "      final prefs = await SharedPreferences.getInstance();\n"
+     "      configMap['iosTunnel'] = {\n"
+     "        'dnsMode': prefs.getString('ios.dnsMode'),\n"
+     "        'excludedRoutes': prefs.getStringList('ios.excludedRoutes'),\n"
+     "        'excludedDomains': prefs.getStringList('ios.excludedDomains'),\n"
+     "        'mtu': prefs.getInt('ios.mtu'),\n"
+     "        'killSwitch': prefs.getBool('ios.killSwitch'),\n"
+     "      };\n"
+     "    }")
+edit("lib/providers/actions/backup.dart",
+     "    if (config != null) {\n"
+     "      _restoreSettings(config, configMap?['patchClashConfig']);\n"
+     "    }",
+     "    if (config != null) {\n"
+     "      _restoreSettings(config, configMap?['patchClashConfig']);\n"
+     "    }\n"
+     "    if (system.isIOS && configMap?['iosTunnel'] is Map) {\n"
+     "      final iosTunnel = configMap!['iosTunnel'] as Map;\n"
+     "      final prefs = await SharedPreferences.getInstance();\n"
+     "      Future<void> restoreString(String key, Object? value) async {\n"
+     "        if (value is String) {\n"
+     "          await prefs.setString(key, value);\n"
+     "        } else {\n"
+     "          await prefs.remove(key);\n"
+     "        }\n"
+     "      }\n"
+     "\n"
+     "      Future<void> restoreList(String key, Object? value) async {\n"
+     "        if (value is List) {\n"
+     "          await prefs.setStringList(\n"
+     "            key,\n"
+     "            [for (final item in value) '$item'],\n"
+     "          );\n"
+     "        } else {\n"
+     "          await prefs.remove(key);\n"
+     "        }\n"
+     "      }\n"
+     "\n"
+     "      await restoreString('ios.dnsMode', iosTunnel['dnsMode']);\n"
+     "      await restoreList('ios.excludedRoutes', iosTunnel['excludedRoutes']);\n"
+     "      await restoreList('ios.excludedDomains', iosTunnel['excludedDomains']);\n"
+     "      if (iosTunnel['mtu'] is int) {\n"
+     "        await prefs.setInt('ios.mtu', iosTunnel['mtu'] as int);\n"
+     "      } else {\n"
+     "        await prefs.remove('ios.mtu');\n"
+     "      }\n"
+     "      if (iosTunnel['killSwitch'] is bool) {\n"
+     "        await prefs.setBool('ios.killSwitch', iosTunnel['killSwitch'] as bool);\n"
+     "      } else {\n"
+     "        await prefs.remove('ios.killSwitch');\n"
+     "      }\n"
+     "    }")
+
+# App-channel enable guards (app is non-null on iOS now): the Android
+# DownloadManager path and the Android asset extractor must not be
+# taken on iOS, where AppDelegate answers nil and the callers would
+# believe a download/extraction happened.
+edit("lib/common/request.dart",
+     "      if (app case final android?) {",
+     "      if (Platform.isIOS) {\n"
+     "        throw UnsupportedError(\n"
+     "          'iOS 不支持应用内下载更新包，请手动安装新版 IPA',\n"
+     "        );\n"
+     "      }\n"
+     "      if (app case final android?) {")
+edit("lib/core/controller.dart",
+     "        if (app case final app?) {\n"
+     "          await app.extractAsset(asset, geoFile.path);",
+     "        if (system.isAndroid) {\n"
+     "          await app!.extractAsset(asset, geoFile.path);")
+
+# Opened config files: AppDelegate wraps the copied file as
+# flclash://install-config?url=<local path>. Accept local paths here
+# and import them as file profiles instead of downloading.
+edit("lib/common/link.dart",
+     "  if (url == null ||\n"
+     "      url.isEmpty ||\n"
+     "      _linkControlChars.hasMatch(url) ||\n"
+     "      !(url.isUrl || url.isShareLink)) {",
+     "  if (url == null ||\n"
+     "      url.isEmpty ||\n"
+     "      _linkControlChars.hasMatch(url) ||\n"
+     "      !(url.isUrl || url.isShareLink || url.startsWith('/'))) {")
+edit("lib/providers/actions/profiles.dart",
+     "      () => link.isShareLink",
+     "      () => link.startsWith('/')\n"
+     "          ? _withAgeSecretKey(\n"
+     "              Profile.normal(\n"
+     "                label: label ?? basename(link),\n"
+     "              ).copyWith(ageSecretKey: ageSecretKey),\n"
+     "              (profile) async => profile.saveFile(\n"
+     "                await File(link).readAsBytes(),\n"
+     "                validate: _validateProfile,\n"
+     "              ),\n"
+     "            )\n"
+     "          : link.isShareLink")
+
 
 if failures:
     print("\nFAILED anchors:")

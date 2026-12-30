@@ -50,7 +50,52 @@ class _IosAccessViewState extends m.State<IosAccessView> {
     });
   }
 
+  /// First invalid line in [text] per [valid], null when all pass.
+  /// Saving a malformed CIDR/domain used to succeed silently and
+  /// then do nothing at tunnel start.
+  String? _firstInvalid(String text, bool Function(String) valid) {
+    for (final line in text.split('\n')) {
+      final value = line.trim();
+      if (value.isNotEmpty && !valid(value)) return value;
+    }
+    return null;
+  }
+
+  bool _validRoute(String value) {
+    final slash = value.lastIndexOf('/');
+    final address = slash < 0 ? value : value.substring(0, slash);
+    final isV4 = RegExp(r'^(\d{1,3}\.){3}\d{1,3}$').hasMatch(address) &&
+        address.split('.').every((part) => int.parse(part) <= 255);
+    final isV6 = address.contains(':') &&
+        RegExp(r'^[0-9A-Fa-f:]+$').hasMatch(address);
+    if (!isV4 && !isV6) return false;
+    if (slash < 0) return true;
+    final prefix = int.tryParse(value.substring(slash + 1));
+    return prefix != null && prefix >= 0 && prefix <= (isV6 ? 128 : 32);
+  }
+
+  bool _validDomain(String value) =>
+      RegExp(
+        r'^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)*[A-Za-z]{2,}$',
+      ).hasMatch(value);
+
   Future<void> _save() async {
+    final badRoute = _firstInvalid(_routes.text, _validRoute);
+    final badDomain = _firstInvalid(_domains.text, _validDomain);
+    if (badRoute != null || badDomain != null) {
+      if (mounted) {
+        m.ScaffoldMessenger.of(context).showSnackBar(
+          m.SnackBar(
+            content: m.Text(
+              badRoute != null
+                  ? '排除路由不合法：$badRoute（应为 CIDR，如 192.168.0.0/16）'
+                  : '排除域名不合法：$badDomain（如 example.com）',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(IosTunnelSettings.excludedRoutesKey, _routes.text);
     await prefs.setString(

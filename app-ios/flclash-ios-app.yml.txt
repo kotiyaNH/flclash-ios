@@ -7,8 +7,10 @@ on:
     branches: [main]
     paths:
       - "app-ios/**"
+      - "!app-ios/RESULT.md"
       - "prototype/Tunnel/**"
       - "prototype/Shared/**"
+      - "prototype/App/*.entitlements"
       - ".github/workflows/flclash-ios-app.yml"
   workflow_dispatch:
 
@@ -61,6 +63,8 @@ jobs:
     timeout-minutes: 110
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: 环境记录
         run: |
@@ -280,7 +284,12 @@ jobs:
           flutter --version | tee /tmp/appios/flutter.txt
           flutter create --platforms=ios --org com.lalve --project-name fl_clash . 2>&1 | tee /tmp/appios/flutter-create.log | tail -5
           cp "$GITHUB_WORKSPACE/app-ios/overlay/ios/Runner/AppDelegate.swift" ios/Runner/AppDelegate.swift
-          ls ios/Runner/SceneDelegate.swift 2>/dev/null && echo "⚠️ 模板含 SceneDelegate，window 通道注册需复核" || true
+          cp "$GITHUB_WORKSPACE/app-ios/overlay/ios/Runner/SceneDelegate.swift" ios/Runner/SceneDelegate.swift
+          for hook in "class SceneDelegate: FlutterSceneDelegate" openURLContexts handleIncomingLink performActionFor handleShortcut connectionOptions.shortcutItem connectionOptions.urlContexts; do
+            grep -q "$hook" ios/Runner/SceneDelegate.swift || { echo "❌ SceneDelegate 缺转发钩子: $hook"; exit 1; }
+          done
+          grep -q "func handleIncomingLink" ios/Runner/AppDelegate.swift || { echo "❌ AppDelegate.handleIncomingLink 不是 internal, SceneDelegate 转发不到"; exit 1; }
+          echo "✅ SceneDelegate 深链+快捷转发钩子齐全"
           # Info.plist 权限键/URL Scheme + 上游图标入 AppIcon（flutter create 后才有 ios/）
           python3 "$GITHUB_WORKSPACE/app-ios/tools/apply_overlay.py" --ios-plist-icon 2>&1 | tee /tmp/appios/plist-icon.log
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' ios/Runner/Info.plist
@@ -314,7 +323,7 @@ jobs:
           test -d "$APP_SRC"
           rm -rf build/ios/iphoneos/Runner.app
           mkdir -p build/ios/iphoneos
-          cp -R "$APP_SRC" build/ios/iphoneos/Runner.app
+          ditto "$APP_SRC" build/ios/iphoneos/Runner.app
           test -d build/ios/iphoneos/Runner.app/Frameworks/App.framework
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' build/ios/iphoneos/Runner.app/Info.plist
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' build/ios/iphoneos/Runner.app/Info.plist
@@ -329,10 +338,19 @@ jobs:
           APP=/tmp/flclash/build/ios/iphoneos/Runner.app
           APPEX="$GITHUB_WORKSPACE/app-ios/build-tunnel/derived/Build/Products/Release-iphoneos/FlClashTunnel.appex"
           mkdir -p "$APP/PlugIns"
-          cp -R "$APPEX" "$APP/PlugIns/"
+          ditto "$APPEX" "$APP/PlugIns/FlClashTunnel.appex"
           # 显示名与版本定版
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName FlClash" "$APP/Info.plist" || \
             /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string FlClash" "$APP/Info.plist"
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          APP_BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
+          test -n "$APP_VERSION" && test -n "$APP_BUILD"
+          EXT_PLIST="$APP/PlugIns/FlClashTunnel.appex/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$EXT_PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VERSION" "$EXT_PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$EXT_PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $APP_BUILD" "$EXT_PLIST"
+          echo "版本定版: 主 App 与扩展同为 $APP_VERSION ($APP_BUILD)"
           # ESign 重签按执行位识别 Mach-O：App/sqlite3 天生 0644 会漏签，
           # 旧 ad-hoc seal 残留与主 App 不同 Team 会被 dyld 瞬杀。统一 755 并删旧 seal。
           chmod 755 "$APP/Runner" "$APP/PlugIns/FlClashTunnel.appex/FlClashTunnel"
@@ -343,8 +361,8 @@ jobs:
             rm -rf "$fw/_CodeSignature"
           done
           rm -rf /tmp/Payload && mkdir -p /tmp/Payload
-          cp -R "$APP" /tmp/Payload/FlClash.app
-          (cd /tmp && zip -qr "$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa" Payload)
+          ditto "$APP" /tmp/Payload/FlClash.app
+          ditto -c -k --keepParent /tmp/Payload "$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa"
           ls -lh "$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa"
 
       # 验 IPA 本体：解开交付的 .ipa 再查，不验打包前的 .app 目录
@@ -449,6 +467,23 @@ jobs:
               V=$(plist "$APP/Info.plist" "$k")
               [ -n "$V" ] && [ "$V" != "读取失败" ] && echo "✅ 主 App $k=$V" || fail "主 App Info.plist 缺 $k"
             done
+            APP_VER=$(plist "$APP/Info.plist" CFBundleShortVersionString)
+            EXT_VER=$(plist "$APPEX/Info.plist" CFBundleShortVersionString)
+            APP_BUILD_NO=$(plist "$APP/Info.plist" CFBundleVersion)
+            EXT_BUILD_NO=$(plist "$APPEX/Info.plist" CFBundleVersion)
+            echo "版本: 主 App $APP_VER ($APP_BUILD_NO) / 扩展 $EXT_VER ($EXT_BUILD_NO)"
+            [ -n "$APP_VER" ] && [ "$APP_VER" != "读取失败" ] && [ "$APP_VER" = "$EXT_VER" ] \
+              && echo "✅ 双端版本号一致" || fail "双端版本号不一致: 主 $APP_VER 扩展 $EXT_VER"
+            [ -n "$APP_BUILD_NO" ] && [ "$APP_BUILD_NO" != "读取失败" ] && [ "$APP_BUILD_NO" = "$EXT_BUILD_NO" ] \
+              && echo "✅ 双端 build 号一致" || fail "双端 build 号不一致: 主 $APP_BUILD_NO 扩展 $EXT_BUILD_NO"
+            LOCALIZATIONS=$(plist "$APP/Info.plist" CFBundleLocalizations)
+            echo "CFBundleLocalizations: $LOCALIZATIONS"
+            for loc in en zh ja; do
+              echo "$LOCALIZATIONS" | grep -qw "$loc" && echo "✅ 本地化 $loc" || fail "CFBundleLocalizations 缺 $loc"
+            done
+            DOC_TYPES=$(plist "$APP/Info.plist" CFBundleDocumentTypes)
+            echo "$DOC_TYPES" | grep -q "com.lalve.flclash.config" \
+              && echo "✅ 文档类型 com.lalve.flclash.config" || fail "CFBundleDocumentTypes 缺配置文件类型"
             EXT_MIN_OS=$(plist "$APPEX/Info.plist" MinimumOSVersion)
             [ -n "$EXT_MIN_OS" ] && [ "$EXT_MIN_OS" != "读取失败" ] \
               && echo "✅ 扩展 MinimumOSVersion=$EXT_MIN_OS" || fail "扩展 Info.plist 缺 MinimumOSVersion"
@@ -479,22 +514,34 @@ jobs:
           cat /tmp/appios/verify.txt
           [ "$STATUS" = success ] || exit 1
 
-      - name: Upload artifact
+      - name: Upload IPA artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: FlClash-iOS-unsigned-ipa
           if-no-files-found: warn
+          path: FlClash-iOS-unsigned.ipa
+
+      - name: Upload logs artifact
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-iOS-build-logs
+          if-no-files-found: ignore
           path: |
-            FlClash-iOS-unsigned.ipa
+            /tmp/appios/*.log
+            /tmp/appios/*.txt
             prototype/App/*.entitlements
             prototype/Tunnel/*.entitlements
             app-ios/README.md
 
       - name: 生成 RESULT.md 并提交回分支
         if: always()
+        continue-on-error: true
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p app-ios
           {
@@ -539,9 +586,15 @@ jobs:
           } > app-ios/RESULT.md
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "非 main 触发 (${{ github.ref }}), RESULT.md 只生成不回写"
+            cat app-ios/RESULT.md
+            exit 0
+          fi
           git add app-ios/RESULT.md
           if git diff --cached --quiet; then echo "RESULT 无变化"; else
             git commit -m "app-ios: 构建结果回写 RESULT.md [skip ci]"
+            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
             git pull --rebase origin main || true
             git push origin HEAD:main
           fi

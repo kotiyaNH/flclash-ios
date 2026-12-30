@@ -89,7 +89,9 @@ struct SanitizedConfig {
 /// 订阅 YAML 行式清洗（纯 Foundation，不引第三方库）。
 ///
 /// 两级：
-/// - 一级（默认）：删与 iOS 隧道冲突的顶层段（tun/listeners/外部控制等）、
+/// - 一级（默认）：删与 iOS 隧道冲突的顶层段（tun/listeners/外部控制等，
+///   含 mesh/mitm——iOS 扩展载不了 tsnet、MITM 限额极小且宿主未接，
+///   订阅自带这两段只会让核心空转/报错，剥离并记 removedTopLevelKeys）、
 ///   本地监听端口归零、allow-lan/geo-auto-update 关、dns.listen 删、
 ///   节点重名保留首个、删 PROCESS-*/UID 规则、provider 绝对/穿越 path 改写。
 ///   节点不按类型过滤（anytls/vless/hysteria2 等上游支持的类型原样保留，
@@ -133,6 +135,9 @@ enum ConfigSanitizer {
         "find-process-mode", "routing-mark", "interface-name",
         "bind-address", "authentication", "skip-auth-prefixes",
         "lan-allowed-ips", "lan-disallowed-ips", "iptables", "experimental",
+        // mesh（Tailscale/tsnet 扩展内不可用）与 mitm（宿主未接、
+        // 扩展内存限额下不可用）：整段剥离，两级都删。
+        "mesh", "mitm",
     ]
 
     private static let portKeys: Set<String> = [
