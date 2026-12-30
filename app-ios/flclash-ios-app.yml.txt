@@ -155,7 +155,7 @@ jobs:
             # 非严格只是不拦上游重建的正常浮动，坏文件（错误页/截断/
             # 下错资产）仍必须在这里真失败，不许放行进包。
             if [ "$size" -lt "$min" ]; then
-              echo "❌ $dest 体积异常：$size 字节（下限 $min），疑似下到错误页"; exit 1
+              echo "❌ $dest 体积异常：$size 字节（下限 ${min}），疑似下到错误页"; exit 1
             fi
             if head -c 15 "$dest.tmp" | grep -qi '<!doctype\|<html'; then
               echo "❌ $dest 内容是 HTML 不是数据文件"; exit 1
@@ -174,16 +174,16 @@ jobs:
                 fi
                 ;;
               *)
-                echo "❌ fetch 未知类型 kind=$kind（$dest）"; exit 1
+                echo "❌ fetch 未知类型 kind=${kind}（${dest}）"; exit 1
                 ;;
             esac
-            echo "✅ $dest 魔数/大小下限校验通过（size=$size）"
+            echo "✅ $dest 魔数/大小下限校验通过（size=${size}）"
             # 上游 .sha256sum 验传输完整性（与钉版无关，防下坏）
             if curl -fsL --retry 2 -o "$dest.sha256sum" "$url.sha256sum" 2>/dev/null; then
               want=$(awk '{print $1}' "$dest.sha256sum" | head -1)
               got=$(shasum -a 256 "$dest.tmp" | awk '{print $1}')
               if [ "$want" != "$got" ]; then
-                echo "❌ $dest 与上游 sha256 不符：期望 $want 实际 $got（下载损坏）"; exit 1
+                echo "❌ $dest 与上游 sha256 不符：期望 $want 实际 ${got}（下载损坏）"; exit 1
               fi
               echo "✅ $dest 上游 sha256 校验通过"
             else
@@ -205,7 +205,7 @@ jobs:
               fi
               echo "ℹ️ GEO_STRICT_PIN=false（默认），不拦浮动，实际哈希记录进 RESULT.md"
             else
-              echo "✅ $dest 与钉版参考值一致（size=$size）"
+              echo "✅ $dest 与钉版参考值一致（size=${size}）"
             fi
             mv "$dest.tmp" "$dest"
           }
@@ -397,13 +397,13 @@ jobs:
             APP_COUNT=$(find "$VDIR/Payload" -maxdepth 1 -name '*.app' -type d 2>/dev/null | wc -l | tr -d ' ')
             [ "$APP_COUNT" = "1" ] && [ -d "$APP" ] \
               && echo "✅ Payload/FlClash.app 唯一" \
-              || fail "Payload 内 .app 数量=$APP_COUNT（期望恰 1 个 FlClash.app）"
+              || fail "Payload 内 .app 数量=${APP_COUNT}（期望恰 1 个 FlClash.app）"
             plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || echo 读取失败; }
             APP_ID=$(plist "$APP/Info.plist" CFBundleIdentifier)
             EXT_ID=$(plist "$APPEX/Info.plist" CFBundleIdentifier)
             EXT_POINT=$(plist "$APPEX/Info.plist" NSExtension:NSExtensionPointIdentifier)
-            echo "主 App Bundle ID：$APP_ID（期望 com.lalve.livecontainer）"
-            echo "扩展 Bundle ID：$EXT_ID（期望 com.lalve.livecontainer.tunnel）"
+            echo "主 App Bundle ID：${APP_ID}（期望 com.lalve.livecontainer）"
+            echo "扩展 Bundle ID：${EXT_ID}（期望 com.lalve.livecontainer.tunnel）"
             echo "NSExtensionPointIdentifier：$EXT_POINT"
             [ "$APP_ID" = "com.lalve.livecontainer" ] || fail "主 App Bundle ID 不符"
             [ "$EXT_ID" = "com.lalve.livecontainer.tunnel" ] || fail "扩展 Bundle ID 不符"
@@ -413,7 +413,7 @@ jobs:
             # geo 三件（ASN 随 INCLUDE_ASN；关时明说跳过，不算失败）
             for g in Country.mmdb GeoSite.dat; do
               if [ -f "$APPEX/$g" ] && [ "$(stat -f%z "$APPEX/$g")" -gt 1000000 ]; then
-                echo "✅ geo $g（$(stat -f%z "$APPEX/$g") 字节）"
+                echo "✅ geo ${g}（$(stat -f%z "$APPEX/$g") 字节）"
               else
                 fail "geo 缺失或体积异常：$g"
               fi
@@ -462,7 +462,7 @@ jobs:
             # Info.plist 关键键
             DISPLAY_NAME=$(plist "$APP/Info.plist" CFBundleDisplayName)
             [ "$DISPLAY_NAME" = "FlClash" ] && echo "✅ CFBundleDisplayName=FlClash" \
-              || fail "CFBundleDisplayName=$DISPLAY_NAME（期望 FlClash）"
+              || fail "CFBundleDisplayName=${DISPLAY_NAME}（期望 FlClash）"
             for k in CFBundleExecutable MinimumOSVersion; do
               V=$(plist "$APP/Info.plist" "$k")
               [ -n "$V" ] && [ "$V" != "读取失败" ] && echo "✅ 主 App $k=$V" || fail "主 App Info.plist 缺 $k"

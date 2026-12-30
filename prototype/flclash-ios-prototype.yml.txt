@@ -197,7 +197,7 @@ jobs:
             curl -fL --retry 3 --retry-delay 5 -o "$dest.tmp" "$url"
             size=$(stat -f%z "$dest.tmp")
             if [ "$size" -lt "$min" ]; then
-              echo "❌ $dest 体积异常：$size 字节（下限 $min），疑似下到错误页"; exit 1
+              echo "❌ $dest 体积异常：$size 字节（下限 ${min}），疑似下到错误页"; exit 1
             fi
             if head -c 15 "$dest.tmp" | grep -qi '<!doctype\|<html'; then
               echo "❌ $dest 内容是 HTML 不是数据文件"; exit 1
@@ -365,8 +365,8 @@ jobs:
             EXT_CLASS=$(plist "$APPEX/Info.plist" NSExtension:NSExtensionPrincipalClass)
             APP_VER=$(plist "$APP/Info.plist" CFBundleShortVersionString)
             APP_BUILD=$(plist "$APP/Info.plist" CFBundleVersion)
-            echo "主 App Bundle ID：$APP_ID（期望 com.lalve.livecontainer）"
-            echo "扩展 Bundle ID：$EXT_ID（期望 com.lalve.livecontainer.tunnel）"
+            echo "主 App Bundle ID：${APP_ID}（期望 com.lalve.livecontainer）"
+            echo "扩展 Bundle ID：${EXT_ID}（期望 com.lalve.livecontainer.tunnel）"
             echo "NSExtensionPointIdentifier：$EXT_POINT"
             echo "NSExtensionPrincipalClass：$EXT_CLASS"
             echo "版本：$APP_VER ($APP_BUILD)（期望 0.1.0 (1)）"
@@ -394,7 +394,7 @@ jobs:
               if [ -f "$APPEX/$g" ]; then
                 echo "✅ geo 在 appex 根：$g bytes=$(stat -f%z "$APPEX/$g")"
               else
-                echo "❌ geo 不在 appex 根：$g（查 project.yml 资源声明与生成时机）"
+                echo "❌ geo 不在 appex 根：${g}（查 project.yml 资源声明与生成时机）"
                 STATUS=failure
               fi
             done

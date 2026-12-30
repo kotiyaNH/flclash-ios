@@ -40,7 +40,7 @@ jobs:
             if "$@" >> "$LOG" 2>&1; then
               note "- ✅ $desc"
             else
-              note "- ❌ $desc（见下方日志尾部）"
+              note "- ❌ ${desc}（见下方日志尾部）"
               STATUS=failure
             fi
           }
