@@ -52,7 +52,7 @@ env:
   # ASN 库若被核心全量载入会吃常驻内存（mmap 则影响小），真机需实测
   # 带 IP-ASN 规则时的扩展内存。缺失不阻塞启动（核心后台自下载、
   # 规则暂不命中），内存/体积出问题时改 false 即回退不打包。
-  INCLUDE_ASN: "true"
+  INCLUDE_ASN: "false"
   GEO_ASN_SIZE: "9094343"
   GEO_ASN_SHA256: 397f7c0549849a70463779c0710aa17c098ab705d98d0231f97e4cf4127a88c8
 
@@ -299,7 +299,7 @@ jobs:
           grep PRODUCT_BUNDLE_IDENTIFIER ios/Runner.xcodeproj/project.pbxproj
           flutter pub get 2>&1 | tee /tmp/appios/pubget.log | tail -20
           flutter analyze --no-fatal-infos lib/core/ios_backend.dart lib/views/ios_access.dart 2>&1 | tee /tmp/appios/analyze.log | tail -30 || true
-          flutter build ios --release --config-only --no-codesign 2>&1 | tee /tmp/appios/flutter-config.log | tail -20
+          flutter build ios --release --config-only --no-codesign --build-number=${{ github.run_number }} --dart-define=IOS_BUILD=${{ github.run_number }} 2>&1 | tee /tmp/appios/flutter-config.log | tail -20
           grep -E 'FLUTTER_BUILD_MODE|FLUTTER_TARGET' ios/Flutter/Generated.xcconfig || true
           ls ios/Runner/GeneratedPluginRegistrant.* 2>/dev/null || true
           if [ -f ios/Podfile ]; then
@@ -378,8 +378,8 @@ jobs:
           done
           rm -rf /tmp/Payload && mkdir -p /tmp/Payload
           ditto "$APP" /tmp/Payload/FlClash.app
-          ditto -c -k --keepParent /tmp/Payload "$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa"
-          ls -lh "$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa"
+          ditto -c -k --keepParent /tmp/Payload "$GITHUB_WORKSPACE/FlClash-iOS-${{ github.run_number }}-unsigned.ipa"
+          ls -lh "$GITHUB_WORKSPACE/FlClash-iOS-${{ github.run_number }}-unsigned.ipa"
 
       # 验 IPA 本体：解开交付的 .ipa 再查，不验打包前的 .app 目录
       # （zip 过程丢执行位/漏文件只有解本体才看得见）。全程 set +e
@@ -390,7 +390,7 @@ jobs:
         continue-on-error: true
         run: |
           set -u; set +e; set +o pipefail
-          IPA="$GITHUB_WORKSPACE/FlClash-iOS-unsigned.ipa"
+          IPA="$GITHUB_WORKSPACE/FlClash-iOS-${{ github.run_number }}-unsigned.ipa"
           VDIR=/tmp/verify-ipa
           APP="$VDIR/Payload/FlClash.app"
           APPEX="$APP/PlugIns/FlClashTunnel.appex"
@@ -492,6 +492,15 @@ jobs:
               && echo "✅ 双端版本号一致" || fail "双端版本号不一致: 主 $APP_VER 扩展 $EXT_VER"
             [ -n "$APP_BUILD_NO" ] && [ "$APP_BUILD_NO" != "读取失败" ] && [ "$APP_BUILD_NO" = "$EXT_BUILD_NO" ] \
               && echo "✅ 双端 build 号一致" || fail "双端 build 号不一致: 主 $APP_BUILD_NO 扩展 $EXT_BUILD_NO"
+            # 每包唯一身份：build 号=run 号、文件名带 run 号，防侧载
+            # 缓存按旧固定版本/文件名装回旧二进制（#34 排除页旧样根因）
+            [ "$APP_BUILD_NO" = "${{ github.run_number }}" ] \
+              && echo "✅ CFBundleVersion=run 号 ${{ github.run_number }}" || fail "CFBundleVersion=$APP_BUILD_NO（期望 run 号 ${{ github.run_number }}）"
+            if grep -a -q '启用排除' "$APP/Frameworks/App.framework/App" 2>/dev/null; then
+              echo "✅ App.framework 含排除页新代码（启用排除）"
+            else
+              fail "App.framework 无排除页新代码字符串（启用排除）"
+            fi
             LOCALIZATIONS=$(plist "$APP/Info.plist" CFBundleLocalizations)
             echo "CFBundleLocalizations: $LOCALIZATIONS"
             for loc in en zh ja; do
@@ -536,7 +545,7 @@ jobs:
         with:
           name: FlClash-iOS-unsigned-ipa
           if-no-files-found: warn
-          path: FlClash-iOS-unsigned.ipa
+          path: FlClash-iOS-${{ github.run_number }}-unsigned.ipa
 
       - name: Upload logs artifact
         if: always()
@@ -564,7 +573,7 @@ jobs:
             echo "# FlClash iOS 原版 UI 构建结果"
             echo
             if [ "${{ steps.verify.outcome }}" = "success" ]; then
-              echo "- 结论：✅ 成功，FlClash-iOS-unsigned.ipa 已产出（artifact: FlClash-iOS-unsigned-ipa）"
+              echo "- 结论：✅ 成功，FlClash-iOS-${{ github.run_number }}-unsigned.ipa 已产出（artifact: FlClash-iOS-unsigned-ipa）"
             else
               echo "- 结论：❌ 未通过，见下方各步与日志尾部"
             fi
