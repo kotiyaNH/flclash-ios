@@ -445,27 +445,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             + "排除路由 \(routesResult.routes.count) 条，排除域名 "
             + "\(domainsResult.domains.count) 条，DNS 模式 \(dnsModeResult.mode)")
 
-        // fail-closed guard 先行：参数一解析完就下发系统网络设置
-        // （双栈默认路由 + DNS 全匹配指向隧道），后面的 YAML 改写/清洗、
-        // geo 拷贝、核心启动、config.apply 三级降级、启动 patch 全在
-        // guard 内进行——期间流量进 utun 排队/丢弃、DNS 查询等核心
-        // dns_hijack，不再像旧顺序（apply 完才下发设置）那样在整个
-        // 启动期直连泄漏。核心自身出站 socket 在 NE 扩展里天然不进
-        // 隧道，provider/geo 拉取不受 guard 影响。guard 之前的读配置/
-        // 解析参数窗口（毫秒级）与 excludedRoutes 显式排除网段是仅剩
-        // 的直连面，前者靠主 App includeAllNetworks 收窄，后者是用户
-        // 显式配置、启动日志与 status 计数明示。
-        mark(.networkSettings)
-        try await setTunnelNetworkSettings(makeNetworkSettings(
-            mtu: mtuResult.mtu, excludedRoutes: routesResult.routes))
-        stateLock.lock()
-        networkGuardAt = Date()
-        stateLock.unlock()
-        appendStartupLine("fail-closed guard 已生效：双栈默认路由 + DNS "
-            + "全匹配已下发，tun.start 前流量进隧道排队/丢弃不直连"
-            + (routesResult.routes.isEmpty ? ""
-               : "；excludedRoutes 的 \(routesResult.routes.count) 条网段"
-                 + "按显式配置绕过隧道直连"))
+        // 网络设置下发推迟到 config.apply 与 startupPatch 完成之后、
+        // acquireTunnelFD() 之前（与真机已验证可连的 874c2f4 启动序一致）：
+        // 启动期提前下发双栈默认路由 + 全域名 DNS 指向尚无读者的 utun，
+        // 若遇核心初始化/配置应用耗时或异常，容易引发连接不稳定或超时断开。
         if startupMode == "direct" {
             addWarning("当前为 direct 模式：流量经隧道后按直连出站"
                 + "（用户显式选择，非泄漏窗口），切回 rule/global 后走代理")
@@ -669,7 +652,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             _ = await fetchGeneral()
         }
 
-        // 7. 网络设置已在 guard 阶段下发（见上），此处直接拿 fd。
+        // 7. 下发系统网络设置（双栈默认路由 + DNS 全匹配指向隧道），
+        //    紧接在 acquireTunnelFD() / tun.start 之前，避免启动期长时间
+        //    挂在无读者的 utun 上（与真机已验证可连的 874c2f4 一致）。
+        mark(.networkSettings)
+        try await setTunnelNetworkSettings(makeNetworkSettings(
+            mtu: mtuResult.mtu, excludedRoutes: routesResult.routes))
+        stateLock.lock()
+        networkGuardAt = Date()
+        stateLock.unlock()
+        appendStartupLine("网络设置已下发：双栈默认路由 + DNS 全匹配"
+            + (routesResult.routes.isEmpty ? ""
+               : "；excludedRoutes 的 \(routesResult.routes.count) 条网段绕过隧道"))
+
         // 8. 拿 utun fd：packetFlow 的 socket.fileDescriptor 是业界通行做法
         //    （WireGuard/sing-box 同款 KVC）。fd 所有权归 packetFlow，必须 dup
         //    一份再交核心——concord_adopt_fd 接管并负责关闭交过去的那份。
@@ -714,6 +709,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 只进启动日志，不再挡 startTunnel completion。
         Task { [weak self] in
             await self?.logCoreCapabilitiesAndValidate(profileFile: profileFile)
+            if let stats = try? await self?.core.call(method: "core.stats", params: [:], timeout: 3),
+               let obj = Self.jsonDictionary(from: stats),
+               let rss = Self.intValue(obj["rss"]) {
+                self?.core.appendLog("核心启动后 RSS：\(rss / (1024 * 1024)) MiB（\(rss) B）")
+            }
         }
         startMemoryPressureMonitor()
         startPathMonitor()
@@ -1088,9 +1088,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         GeoSeed(fileName: "GeoSite.dat", isMMDB: false,
                 warnWhenMissing: true,
                 missingNote: "GEOSITE 规则可能失效（核心或按 geox-url 后台自下载）"),
-        GeoSeed(fileName: "ASN.mmdb", isMMDB: true,
-                warnWhenMissing: false,
-                missingNote: "IP-ASN 规则暂不命中（核心或按 geox-url 后台自下载）"),
+        // 暂不主动拷入 ASN.mmdb（约 9.1 MiB）：扩展约 50 MB 杀线吃紧，
+        // 即使旧 workflow 仍将 ASN.mmdb 打进 appex 也不默认落盘载入；
+        // 待真机稳定连接并确认 RSS 余量后再开启。
         GeoSeed(fileName: "geoip.metadb", isMMDB: true,
                 warnWhenMissing: false,
                 missingNote: "无 metadb 种子（有 Country.mmdb 时不影响 GEOIP）"),

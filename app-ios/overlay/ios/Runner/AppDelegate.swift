@@ -31,6 +31,17 @@ import UIKit
   private var lastLink: String?
   private var lastLinkAt = Date.distantPast
 
+  // Host-side diagnostic log ring buffer: always readable via
+  // "diagnosticLogs" even when the tunnel is disconnected/failed, so
+  // NE status transitions, fetchLastDisconnectError, and start/stop
+  // diagnostics always reach the Flutter Logs page.
+  private let diagLock = NSLock()
+  private var diagLogs: [[String: Any]] = []
+  private var diagSeq: Int = 0
+  private let diagLimit = 200
+  private var statusObserver: NSObjectProtocol?
+  private var lastObservedStatus: NEVPNStatus?
+
   // Home-screen quick actions (long-press icon). Labels arrive from Dart
   // via initShortcuts (same payload Android uses); until then the static
   // Info.plist items apply. Types are shared with the plist step in
@@ -189,6 +200,10 @@ import UIKit
         case "command":
           let args = call.arguments as? [String: Any] ?? [:]
           Task { result(await self.command(args)) }
+        case "diagnosticLogs":
+          let args = call.arguments as? [String: Any] ?? [:]
+          let since = (args["sinceSeq"] as? NSNumber)?.intValue ?? 0
+          result(self.diagnosticLogsResponse(sinceSeq: since))
         default:
           result(FlutterMethodNotImplemented)
         }
@@ -454,6 +469,87 @@ import UIKit
     }
   }
 
+  private func appendDiagLog(_ text: String, level: String = "info") {
+    diagLock.lock()
+    diagSeq += 1
+    let entry: [String: Any] = [
+      "seq": diagSeq,
+      "level": level,
+      "time": Int64(Date().timeIntervalSince1970 * 1000),
+      "text": text,
+      "source": "app",
+    ]
+    diagLogs.append(entry)
+    if diagLogs.count > diagLimit {
+      diagLogs.removeFirst(diagLogs.count - diagLimit)
+    }
+    diagLock.unlock()
+  }
+
+  private func diagnosticLogsResponse(sinceSeq: Int) -> [String: Any] {
+    diagLock.lock()
+    let entries = sinceSeq > 0
+      ? diagLogs.filter { ($0["seq"] as? Int ?? 0) > sinceSeq }
+      : diagLogs
+    let latest = diagSeq
+    diagLock.unlock()
+    return ["ok": true, "logs": entries, "latestSeq": latest]
+  }
+
+  private func observeStatus(for manager: NETunnelProviderManager) {
+    if statusObserver != nil { return }
+    let connection = manager.connection
+    lastObservedStatus = connection.status
+    statusObserver = NotificationCenter.default.addObserver(
+      forName: .NEVPNStatusDidChange,
+      object: nil,
+      queue: nil
+    ) { [weak self] notification in
+      guard let self,
+            let conn = notification.object as? NEVPNConnection,
+            conn === self.cachedManager()?.connection
+      else { return }
+      let status = conn.status
+      let changed = self.lastObservedStatus != status
+      self.lastObservedStatus = status
+      guard changed else { return }
+      let name = self.statusName(status)
+      if status == .disconnected || status == .invalid {
+        Task {
+          if let err = await self.lastDisconnectError(conn), !err.isEmpty {
+            self.appendDiagLog("VPN 状态变化：\(name)（\(err)）", level: "error")
+          } else {
+            self.appendDiagLog("VPN 状态变化：\(name)", level: "warning")
+          }
+        }
+      } else {
+        self.appendDiagLog("VPN 状态变化：\(name)")
+      }
+    }
+  }
+
+  /// Recursively strip NSNull / non-plist values so saveToPreferences()
+  /// cannot fail or silently drop providerConfiguration.
+  private func sanitizePlistValue(_ value: Any) -> Any? {
+    if value is NSNull { return nil }
+    if let s = value as? String { return s }
+    if let n = value as? NSNumber { return n }
+    if let b = value as? Bool { return b }
+    if let d = value as? Data { return d }
+    if let date = value as? Date { return date }
+    if let array = value as? [Any] {
+      return array.compactMap { sanitizePlistValue($0) }
+    }
+    if let dict = value as? [String: Any] {
+      var clean: [String: Any] = [:]
+      for (k, v) in dict {
+        if let sanitized = sanitizePlistValue(v) { clean[k] = sanitized }
+      }
+      return clean
+    }
+    return String(describing: value)
+  }
+
   private func failure(
     _ message: String, connection: NEVPNConnection?
   ) async -> [String: Any] {
@@ -462,6 +558,7 @@ import UIKit
        !last.isEmpty, !text.contains(last) {
       text += "（\(last)）"
     }
+    appendDiagLog("隧道错误：\(text)", level: "error")
     return ["ok": false, "error": text]
   }
 
@@ -488,12 +585,15 @@ import UIKit
     guard killSwitchWasOn, first.droppedAfterConnecting else {
       return first.result
     }
+    appendDiagLog("kill switch 开启时连接断开，自动关闭锁定重试", level: "warning")
     let retry = await startTunnelAttempt(args, killSwitchOverride: false)
     var result = retry.result
     if result["ok"] as? Bool == true {
-      result["warning"] = "全流量锁定（kill switch）开启时隧道被系统断开，"
+      let warn = "全流量锁定（kill switch）开启时隧道被系统断开，"
         + "已自动关闭锁定重试并成功连接；本次连接期间切网/重连可能"
         + "有短暂直连窗口。可在排除页关掉锁定避免每次重试。"
+      result["warning"] = warn
+      appendDiagLog(warn, level: "warning")
     }
     return result
   }
@@ -503,20 +603,24 @@ import UIKit
   ) async -> (result: [String: Any], droppedAfterConnecting: Bool) {
     let yaml = args["configYAML"] as? String ?? ""
     guard !yaml.isEmpty else {
+      appendDiagLog("startTunnel 拒绝：配置为空", level: "error")
       return (["ok": false, "error": "配置为空"], false)
     }
     guard yaml.utf8.count <= 8_000_000 else {
+      appendDiagLog("startTunnel 拒绝：配置超过 8MB（\(yaml.utf8.count)B）", level: "error")
       return (["ok": false, "error": "配置过大（超过 8MB），请精简规则"], false)
     }
     var managerRef: NETunnelProviderManager?
     do {
       let manager = await loadManager() ?? NETunnelProviderManager()
       managerRef = manager
+      observeStatus(for: manager)
       // A start with a new config while the tunnel is up (or mid-transition)
       // is a restart: stop first and wait for a real disconnect, otherwise
       // iOS may keep the old providerConfiguration running.
       if manager.connection.status != .disconnected
           && manager.connection.status != .invalid {
+        appendDiagLog("重启隧道：先停止旧连接（当前 \(statusName(manager.connection.status))）")
         manager.connection.stopVPNTunnel()
         let status = await waitForStatus(manager.connection, timeout: 15) {
           $0 == .disconnected || $0 == .invalid
@@ -531,15 +635,18 @@ import UIKit
       proto.providerBundleIdentifier = providerBundleIdentifier
       let name = args["name"] as? String ?? "FlClash"
       proto.serverAddress = name.isEmpty ? "FlClash" : name
+      let attemptID = UUID().uuidString
       var config: [String: Any] = [
         "configYAML": yaml,
         "name": name,
-        "attemptID": UUID().uuidString,
+        "attemptID": attemptID,
       ]
       for key in ["mode", "selectedProxies", "settings", "mtu",
                   "workerThreads", "excludedRoutes", "excludedDomains",
                   "dnsMode"] {
-        if let value = args[key] { config[key] = value }
+        if let value = args[key], let clean = sanitizePlistValue(value) {
+          config[key] = clean
+        }
       }
       // Kill switch (includeAllNetworks, iOS 14+; deployment target is
       // 17 so no availability guard): the system scopes connections to
@@ -566,10 +673,11 @@ import UIKit
       // inside the tunnel).
       let killSwitchRequested = killSwitchOverride
         ?? (args["includeAllNetworks"] as? Bool ?? true)
-      let excludedRouteCount = (args["excludedRoutes"] as? [Any])?
+      let excludedRouteCount = (config["excludedRoutes"] as? [Any])?
         .compactMap { $0 as? String }
         .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         .count ?? 0
+      let excludedDomainCount = (config["excludedDomains"] as? [Any])?.count ?? 0
       let killSwitchSuppressed = killSwitchRequested && excludedRouteCount > 0
       let includeAllNetworks = killSwitchRequested && !killSwitchSuppressed
       proto.includeAllNetworks = includeAllNetworks
@@ -590,9 +698,16 @@ import UIKit
       manager.isEnabled = true
       manager.isOnDemandEnabled = false
       manager.onDemandRules = nil
+      appendDiagLog(
+        "startTunnel attempt=\(attemptID.prefix(8)) name=\(name)"
+        + " mode=\(config["mode"] ?? "rule") mtu=\(config["mtu"] ?? 1400)"
+        + " dns=\(config["dnsMode"] ?? "fake-ip") yaml=\(yaml.utf8.count)B"
+        + " includeAllNetworks=\(includeAllNetworks)"
+        + " exRoutes=\(excludedRouteCount) exDomains=\(excludedDomainCount)")
       try await manager.saveToPreferences()
       try await manager.loadFromPreferences()
       cacheManager(manager)
+      observeStatus(for: manager)
       try manager.connection.startVPNTunnel()
       // Only report success once NE actually reaches .connected. A drop to
       // .disconnected after .connecting (or still disconnected after a

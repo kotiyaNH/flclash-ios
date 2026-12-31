@@ -1,5 +1,4 @@
 import 'dart:async' show unawaited;
-import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/core/ios_backend.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
@@ -32,6 +31,11 @@ class _IosAccessViewState extends State<IosAccessView> {
   bool _touched = false;
   bool _loaded = false;
   String _query = '';
+  late final AppBarSearchState _searchState = AppBarSearchState(
+    onSearch: (value) {
+      if (mounted) setState(() => _query = value);
+    },
+  );
 
   @override
   void initState() { super.initState(); unawaited(_load()); }
@@ -209,9 +213,7 @@ class _IosAccessViewState extends State<IosAccessView> {
     return Scaffold(
       title: '排除应用（iOS）',
       isLoading: !_loaded,
-      searchState: AppBarSearchState(
-        onSearch: (value) => setState(() => _query = value),
-      ),
+      searchState: _searchState,
       searchActions: [?selectAllAction],
       searchInBar: true,
       iconActions: [?selectAllAction],

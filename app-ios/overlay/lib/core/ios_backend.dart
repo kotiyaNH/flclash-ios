@@ -124,6 +124,33 @@ class _IosCoreApi implements CoreApi {
   int _seq = 0;
   String _home = '';
 
+  // Local diagnostic ring buffer so start/stop/delay/probe errors
+  // always surface in the Logs page even when the tunnel is down.
+  final List<LogEntry> _diagLogs = [];
+  int _diagLogReadCursor = 0;
+  static const _diagLogLimit = 200;
+  final Map<String, int> _lastDiagAt = {};
+
+  void _logDiag(
+    String level,
+    String text, {
+    String? throttleKey,
+    Duration throttle = const Duration(seconds: 5),
+  }) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (throttleKey != null) {
+      final prev = _lastDiagAt[throttleKey];
+      if (prev != null && now - prev < throttle.inMilliseconds) return;
+      _lastDiagAt[throttleKey] = now;
+    }
+    _diagLogs.add(LogEntry(level: level, time: now, text: '[iOS] $text'));
+    if (_diagLogs.length > _diagLogLimit) {
+      final drop = _diagLogs.length - _diagLogLimit;
+      _diagLogs.removeRange(0, drop);
+      _diagLogReadCursor = (_diagLogReadCursor - drop).clamp(0, _diagLogs.length);
+    }
+  }
+
   // Last composed config and everything derived from it locally:
   // offline proxy list, proxy definitions, provider listing and the
   // rule table all read this cache instead of the tunnel, so they
@@ -321,17 +348,21 @@ class _IosCoreApi implements CoreApi {
   /// turns these two codes into one visible banner per sweep.
   void _requireEffectiveConfig(String action) {
     if (!_running) {
+      final msg = 'VPN 未开启，请先开启 VPN 再$action';
+      _logDiag('warning', msg, throttleKey: 'offline:$action');
       throw CoreMethodException(
         code: 'tunnel_off',
-        message: 'VPN 未开启，请先开启 VPN 再$action',
+        message: msg,
       );
     }
     if (_configLevel == 0) {
+      final msg =
+          '配置未生效，无法$action，请关闭后重新开启 VPN'
+          '${_statusError == null ? '' : '：$_statusError'}';
+      _logDiag('error', msg, throttleKey: 'fallback:$action');
       throw CoreMethodException(
         code: 'config_not_effective',
-        message:
-            '配置未生效，无法$action，请关闭后重新开启 VPN'
-            '${_statusError == null ? '' : '：$_statusError'}',
+        message: msg,
       );
     }
   }
@@ -1427,6 +1458,7 @@ class _IosCoreApi implements CoreApi {
         // value came back — a core_unavailable throw cancels the
         // whole upstream sweep, and one bad node must not do that.
         _delayErrors[proxy] = error;
+        _logDiag('warning', '测速失败（$proxy）：$error', throttleKey: 'delay:$proxy');
       } else {
         _delayErrors.remove(proxy);
       }
@@ -2909,10 +2941,55 @@ class _IosCoreApi implements CoreApi {
     // different line.
     var previous = <String, int>{};
     var shownFailureAt = 0;
+    var appSeq = 0;
     final minSeverity = _logSeverity(level.name) ?? 0;
     while (true) {
       final map = await _cmdOrNull('logs', {'level': level.name});
       final out = <LogEntry>[];
+      // Local Dart diagnostic logs (start/stop/offline/delay errors).
+      if (_diagLogReadCursor < _diagLogs.length && minSeverity < 4) {
+        final slice = _diagLogs.sublist(_diagLogReadCursor);
+        _diagLogReadCursor = _diagLogs.length;
+        for (final entry in slice) {
+          final sev = _logSeverity(entry.level);
+          if (sev == null || sev >= minSeverity) out.add(entry);
+        }
+      }
+      // Native AppDelegate diagnostic logs (works even when disconnected).
+      if (minSeverity < 4) {
+        try {
+          final native = await _channel
+              .invokeMapMethod<String, Object?>('diagnosticLogs', {
+                'sinceSeq': appSeq,
+              })
+              .timeout(const Duration(seconds: 5));
+          final latest = native?['latestSeq'];
+          if (latest is num && latest.toInt() > appSeq) {
+            appSeq = latest.toInt();
+          }
+          final items = native?['logs'];
+          if (items is List) {
+            for (final item in items) {
+              if (item is! Map) continue;
+              final seq = item['seq'];
+              if (seq is num && seq.toInt() > appSeq) appSeq = seq.toInt();
+              final text = '${item['text'] ?? ''}';
+              if (text.isEmpty) continue;
+              final lvl = _logLevelName(item['level']);
+              final sev = _logSeverity(lvl);
+              if (sev != null && sev < minSeverity) continue;
+              final t = _connTimeMs(item['time']);
+              out.add(
+                LogEntry(
+                  level: lvl,
+                  time: t > 0 ? t : DateTime.now().millisecondsSinceEpoch,
+                  text: '[NATIVE] $text',
+                ),
+              );
+            }
+          }
+        } catch (_) {}
+      }
       // Start failure lines first, once per failure: when the
       // tunnel never connected the logs command above returns
       // null (disconnected gate), and this is the only output

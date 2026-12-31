@@ -1144,6 +1144,33 @@ for _path, _markers in {
         if _marker not in _text:
             failures.append(f"{_path}: exclusion marker missing: {_marker!r}")
 
+# Always keep the logs feed active on iOS even while upstream's
+# openLogs preference defaults to false: otherwise watchLogs() is
+# never subscribed and start failures, disconnect reasons, and delay
+# errors never appear on the Logs page.
+edit("lib/manager/core_manager.dart",
+     "  void _syncLogFeed() {\n"
+     "    if (ref.read(coreStatusProvider) != CoreStatus.connected) {\n"
+     "      return;\n"
+     "    }\n"
+     "    if (ref.read(appSettingProvider).openLogs) {\n"
+     "      _feed('logs', _core.api.watchLogs(), _onLogs);\n"
+     "    } else {\n"
+     "      unawaited(_feeds.remove('logs')?.cancel());\n"
+     "    }\n"
+     "  }",
+     "  void _syncLogFeed() {\n"
+     "    if (ref.read(coreStatusProvider) != CoreStatus.connected) {\n"
+     "      return;\n"
+     "    }\n"
+     "    if (system.isIOS || ref.read(appSettingProvider).openLogs) {\n"
+     "      _feed('logs', _core.api.watchLogs(), _onLogs);\n"
+     "    } else {\n"
+     "      unawaited(_feeds.remove('logs')?.cancel());\n"
+     "    }\n"
+     "  }")
+
+
 if failures:
     print("\nFAILED anchors:")
     for f in failures:

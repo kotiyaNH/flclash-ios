@@ -1,5 +1,12 @@
 # HANDOFF
 
+## 2026-12-31 #34 补丁增量（叠在 `d100bd5` 之上：常开日志流/原生诊断环/延迟下发网络设置/去 ASN 拷贝）
+- **日志页常开（补 `d100bd5` 漏项）**：上游 `lib/models/config.dart` 默认 `openLogs: false`，`CoreManager._syncLogFeed()` 不订阅 `watchLogs()`，即便 `d100bd5` 存了 `_lastStartFailureLines` 也无人拉取。已补 `apply_overlay.py` 补丁 `lib/manager/core_manager.dart`：iOS 上常驻订阅 `watchLogs()`（不受默认 `openLogs: false` 拦住）。
+- **原生诊断环 + plist 清洗**：`AppDelegate.swift` 增 `diagLock`/`diagnosticLogs` 环形缓冲（200 条）+ `NEVPNStatusDidChange` 监听（断开/invalid 时异步拉 `fetchLastDisconnectError`），新增 `diagnosticLogs` 通道方法（离线可读），并递归剥离 `providerConfiguration` 内 `NSNull` 防 `saveToPreferences` 失败；`ios_backend.dart` 增 `_diagLogs`（记 `_requireEffectiveConfig`/单节点 `delay` 错误）并在 `watchLogs()` 合并本地 `_diagLogs` 与原生 `diagnosticLogs`。保留 `d100bd5` 的 `killSwitch` 断开自动关锁重试、110s/120s 超时、失败尾部回传与 `tunnel_off`/`config_not_effective` 横幅提示。
+- **隧道启动序与内存**：`PacketTunnelProvider.swift` 将 `setTunnelNetworkSettings` 移回 `config.apply`/`startupPatch` 之后、`acquireTunnelFD()` 之前（对齐真机已连 `874c2f4`，避免启动期长时间挂在无读者 utun 上）；`geoSeeds` 暂跳过拷入 `ASN.mmdb`（9.1 MiB，缓解 50 MB 扩展 Jetsam，立即生效；`flclash-ios-app.yml.txt` 同步 `INCLUDE_ASN: "false"`）；`tun.start` 后异步记 `core.stats` RSS。
+- **排除页清理**：保留 `d100bd5` 的 `iOS 构建号` 行；另移除未用 `common.dart` import、缓存 `AppBarSearchState`。已解包实查 #34 `App.framework/App` 确认 `启用排除`/`没有匹配的应用`/`排除应用`/`取消全选`/`accessEnabled`/`accessTouched` 全在包内（支持 `d100bd5` 的安装缓存/固定 build 号结论）。
+- **验证**：`py_compile apply_overlay.py`、`docs/selfcheck.py` 过 23 / 不过 0 / 警告 5（基线）、钉版 FlClash `3bd22c4` 实跑 `apply_overlay.py` 全锚点命中 `EXIT=0`；无本地 Xcode/Flutter SDK，首编以 CI 为准。
+
 ## 2026-12-31 #34 隧道开不起来+日志页空白（已修，未推送）
 - 真因链：Dart startEngine 与 AppDelegate startTunnel 同为 30s 预算互赛，AppDelegate 到期主动 stopVPNTunnel 杀掉仍在 connecting 的隧道；扩展启动关键路径上还串行 await 纯诊断 capabilities(10s)+validate(30s)、log/engine 两流串行订阅（各两档×10s）、patch 逐项 15s，冷启动（geo 种子+核心+apply 拉 provider）很容易超 30s 被误杀。失败后 command 通道被 disconnected 门控、扩展进程可能已消失，watchLogs 又吞错且不读 startupEntries，日志页必然空白。
 - 修：Dart 120s / AppDelegate 110s 且超时不再杀隧道（engineStatus 轮询对账）；kill switch 开时 connecting→disconnected 快速失败自动关锁定重试一次并带 warning（save/权限错与超时不重试）；扩展诊断挪到 tun.start 后异步、两流并发订阅、启动 patch 超时 15→6s；command() 加 Swift 侧超时（sendProviderMessage 原无超时会挂死 future）；启动失败尽力抓扩展 startupLogs 随结果回 Dart，watchLogs 把失败行+启动尾巴发进日志页（每失败一次），核心环为空时用 startupEntries 兜底，环行 ISO 时间戳剥离去重。

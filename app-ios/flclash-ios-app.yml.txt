@@ -52,7 +52,7 @@ env:
   # ASN 库若被核心全量载入会吃常驻内存（mmap 则影响小），真机需实测
   # 带 IP-ASN 规则时的扩展内存。缺失不阻塞启动（核心后台自下载、
   # 规则暂不命中），内存/体积出问题时改 false 即回退不打包。
-  INCLUDE_ASN: "true"
+  INCLUDE_ASN: "false"
   GEO_ASN_SIZE: "9094343"
   GEO_ASN_SHA256: 397f7c0549849a70463779c0710aa17c098ab705d98d0231f97e4cf4127a88c8
 
