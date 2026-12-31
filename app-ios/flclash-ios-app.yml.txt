@@ -496,10 +496,19 @@ jobs:
             # 缓存按旧固定版本/文件名装回旧二进制（#34 排除页旧样根因）
             [ "$APP_BUILD_NO" = "${{ github.run_number }}" ] \
               && echo "✅ CFBundleVersion=run 号 ${{ github.run_number }}" || fail "CFBundleVersion=$APP_BUILD_NO（期望 run 号 ${{ github.run_number }}）"
-            if grep -a -q '启用排除' "$APP/Frameworks/App.framework/App" 2>/dev/null; then
-              echo "✅ App.framework 含排除页新代码（启用排除）"
+            # Dart AOT 中文字符串以 UTF-16LE 存入 App.framework（#37 实测：
+            # 启用排除/没有匹配的应用等 utf8=False、utf16le=True；ASCII 标识符
+            # 才是 utf8）。grep 按 utf8 搜中文必然误报无新代码，改 python3
+            # 双编码查多个排除页标记，任一命中即过。
+            if python3 -c '
+            import sys
+            data = open(sys.argv[1], "rb").read()
+            marks = ["启用排除", "没有匹配的应用", "取消全选", "accessEnabled", "IosAccessView"]
+            sys.exit(0 if any(m.encode() in data or m.encode("utf-16le") in data for m in marks) else 1)
+            ' "$APP/Frameworks/App.framework/App" 2>/dev/null; then
+              echo "✅ App.framework 含排除页新代码（启用排除，UTF-16LE）"
             else
-              fail "App.framework 无排除页新代码字符串（启用排除）"
+              fail "App.framework 无排除页新代码字符串（启用排除 utf8/utf16le 均无）"
             fi
             LOCALIZATIONS=$(plist "$APP/Info.plist" CFBundleLocalizations)
             echo "CFBundleLocalizations: $LOCALIZATIONS"
