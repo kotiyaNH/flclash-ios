@@ -1091,6 +1091,59 @@ edit("lib/common/request.dart",
      "      }")
 
 
+# Delay test with the VPN off must prompt, not paint nodes red: the
+# iOS backend throws tunnel_off/config_not_effective (see
+# ios_backend.dart _requireEffectiveConfig), but upstream _probeDelay
+# only logs and silently cancels on core_unavailable, so the sweep
+# ended with no explanation. Show the backend's message once per
+# sweep window, then cancel the rest; no delay value is written, so
+# no node turns red for a test that never ran. Other platforms never
+# emit these codes, so their behavior is unchanged.
+edit("lib/providers/actions/proxies.dart",
+     "class _DelayWindow {\n"
+     "  final TaskPool pool = TaskPool(maxConcurrentDelayTests);\n"
+     "  final Map<String, Future<void>> probes = {};\n"
+     "  final Completer<void> cancelled = Completer<void>();\n"
+     "}",
+     "class _DelayWindow {\n"
+     "  final TaskPool pool = TaskPool(maxConcurrentDelayTests);\n"
+     "  final Map<String, Future<void>> probes = {};\n"
+     "  final Completer<void> cancelled = Completer<void>();\n"
+     "  bool promptShown = false;\n"
+     "}")
+edit("lib/providers/actions/proxies.dart",
+     "      if (error is CoreMethodException && error.isCoreUnavailable) {\n"
+     "        cancelDelayTests();\n"
+     "      }",
+     "      if (error is CoreMethodException &&\n"
+     "          (error.code == 'tunnel_off' ||\n"
+     "              error.code == 'config_not_effective')) {\n"
+     "        if (!window.promptShown) {\n"
+     "          window.promptShown = true;\n"
+     "          dialogs.showBanner(error.message, level: BannerLevel.warning);\n"
+     "        }\n"
+     "        cancelDelayTests();\n"
+     "      } else if (error is CoreMethodException &&\n"
+     "          error.isCoreUnavailable) {\n"
+     "        cancelDelayTests();\n"
+     "      }")
+
+
+# Exclusion-page wiring must land whole: a stale overlay copy or a
+# half-applied tools/network patch once presented as "new code in the
+# package, old page on device". Fail loudly here instead.
+for _path, _markers in {
+    "lib/views/tools.dart": ("_IosAccessItem", "IosAccessView"),
+    "lib/views/config/network.dart": ("IosAccessView",),
+    "lib/views/ios_access.dart": (
+        "启用排除", "searchInBar: true", "AppGlyphs.selectAll", "_avatar",
+    ),
+}.items():
+    _text = (root / _path).read_text() if (root / _path).exists() else ""
+    for _marker in _markers:
+        if _marker not in _text:
+            failures.append(f"{_path}: exclusion marker missing: {_marker!r}")
+
 if failures:
     print("\nFAILED anchors:")
     for f in failures:

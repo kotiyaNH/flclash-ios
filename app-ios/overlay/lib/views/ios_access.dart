@@ -351,6 +351,17 @@ class _IosAccessViewState extends State<IosAccessView> {
                 unawaited(_persist());
               },
             ),
+            // Install identity: every CI build stamps IOS_BUILD (the
+            // workflow run number, also CFBundleVersion). Sideload
+            // caches keyed on the old fixed version/filename once
+            // left a stale binary on device while the IPA already
+            // carried new code; this row proves which build runs.
+            const ListItem(
+              title: Text('iOS 构建号'),
+              subtitle: Text(
+                '#${String.fromEnvironment('IOS_BUILD', defaultValue: 'dev')}',
+              ),
+            ),
           ],
         ),
       ),

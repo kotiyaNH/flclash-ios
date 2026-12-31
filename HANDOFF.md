@@ -1,5 +1,21 @@
 # HANDOFF
 
+## 2026-12-31 #34 隧道开不起来+日志页空白（已修，未推送）
+- 真因链：Dart startEngine 与 AppDelegate startTunnel 同为 30s 预算互赛，AppDelegate 到期主动 stopVPNTunnel 杀掉仍在 connecting 的隧道；扩展启动关键路径上还串行 await 纯诊断 capabilities(10s)+validate(30s)、log/engine 两流串行订阅（各两档×10s）、patch 逐项 15s，冷启动（geo 种子+核心+apply 拉 provider）很容易超 30s 被误杀。失败后 command 通道被 disconnected 门控、扩展进程可能已消失，watchLogs 又吞错且不读 startupEntries，日志页必然空白。
+- 修：Dart 120s / AppDelegate 110s 且超时不再杀隧道（engineStatus 轮询对账）；kill switch 开时 connecting→disconnected 快速失败自动关锁定重试一次并带 warning（save/权限错与超时不重试）；扩展诊断挪到 tun.start 后异步、两流并发订阅、启动 patch 超时 15→6s；command() 加 Swift 侧超时（sendProviderMessage 原无超时会挂死 future）；启动失败尽力抓扩展 startupLogs 随结果回 Dart，watchLogs 把失败行+启动尾巴发进日志页（每失败一次），核心环为空时用 startupEntries 兜底，环行 ISO 时间戳剥离去重。
+- 文件：app-ios/overlay/lib/core/ios_backend.dart、app-ios/overlay/ios/Runner/AppDelegate.swift、prototype/Tunnel/PacketTunnelProvider.swift。验证：selfcheck 25/0/3；本地无 Dart/Swift SDK 未编译，CI 首编+真机复验为准。
+
+## 2026-12-31 #34 排除页旧样真因：安装身份缓存（已修，未推送）
+- 排查结论：路由/锚点无误——tools（_IosAccessItem）与 network TUN 区两入口都指向 IosAccessView，安卓 AccessView 在 iOS 被 isAndroid 门控不可达；overlay 锚点缺失会让 apply_overlay 退出 1 拦构建，不会静默半套；CI 每轮全新克隆 /tmp、无 Dart 构建缓存（仅 Flutter SDK 与 concord 核心缓存）。新 build() 只要运行，彩色头像/搜索/全选/启用开关必现（与上游 access.dart 同款 Scaffold/ListItem 用法），故真机跑的是旧二进制。
+- 真因：每包身份完全相同——CFBundleVersion 恒为上游 pubspec 的 2026110401、IPA 文件名恒为 FlClash-iOS-unsigned.ipa，侧载（ESign）按同版本/同文件名缓存或覆盖安装未真正替换，装的仍是旧包；包内新代码与真机旧样并存由此而来。
+- 修：workflow flutter build 加 --build-number=run 号 + --dart-define=IOS_BUILD=run 号，IPA 文件名带 run 号，验包断言 CFBundleVersion=run 号且 App.framework 含「启用排除」；排除页底部加「iOS 构建号」行可当场核对装的是哪包；apply_overlay 末尾加排除页接线标记断言（tools/network 入口 + ios_access 新元素），防旧 overlay 混入。workflow txt 仍须浏览器整文件替换才生效；下包安装前先删 ESign 里旧 IPA 缓存再装新文件名包。
+- 验证：overlay 叠上游副本实跑全锚点命中 EXIT=0；workflow YAML 解析过；selfcheck 25/0/3 与基线同。未推送。
+
+## 2026-12-31 VPN 关时测速提示（本地改，未推送未构建）
+- 根因：后端 testDelay 关隧道抛 core_unavailable，上游 _probeDelay 只记 debug 日志+静默 cancelDelayTests，UI 无提示、旧延迟读数留红；系统外关 VPN 时 _running 缓存还可能过期放行到扩展 -2。
+- 修：_requireEffectiveConfig 改抛 tunnel_off「VPN 未开启，请先开启 VPN 再测速」/config_not_effective；testDelay 前合并刷新状态（开时 2 秒窗内一次、关时每次快查）；扫测中途关隧道（隧道未连接/未配置/扩展已停止）统一转 tunnel_off 不种子 -2。apply_overlay 给上游 _probeDelay 加补丁：这两码每轮扫测只弹一次 warning banner 后取消其余探针，不写延迟值故不红；其他平台不发这两码无影响。出口 IP/服务检测同走新码与文案。
+- 验证：selfcheck 25/0/3；overlay 叠上游副本 apply_overlay 实跑全锚点命中 EXIT=0。无 Dart/Flutter SDK 未编译，CI 首编+真机为准；旧的已红读数不清除（无清除 API），提示后开 VPN 重测覆盖。
+
 ## 2026-12-30 三 bug 修复 + 排除页（已批准推送构建，不发 Release）
 - 检测写死：扩展 handleCommand 加 probeOutboundIp/probeServices 转发 core probe.outboundIp{proxy,urls,timeout,reuse?}/probe.services{proxy,names,timeout}（含 RPC 名别名，services 裸数组包 items、缺 items 报错）；Dart outboundIp/checkServices 改走 _cmd 按上游 DTO fromJson 形状解析（stamp 顶层 epoch/version，字段防御填充），不再回不支持/[]。
 - 测速：Dart 读 delay error 按节点记录、缺 value 抛 delay_failed（不用 core_unavailable，免一坏节点取消整组扫测）；信号量限并发 4（上游 32 并发压扩展）；删盲重试；去每探针 engineStatus，改读状态缓存 configLevel/lastError，level0（fallback 空配置）engineStatus 报 failed 带 fault，testDelay/probe 前报配置未生效带错。扩展 delay 缺 value/core error 带 error 回。

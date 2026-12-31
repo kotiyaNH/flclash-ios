@@ -470,10 +470,43 @@ import UIKit
   }
 
   private func startTunnelSerial(_ args: [String: Any]) async -> [String: Any] {
+    let first = await startTunnelAttempt(args, killSwitchOverride: nil)
+    if first.result["ok"] as? Bool == true { return first.result }
+    // includeAllNetworks (kill switch, default on) is the newest
+    // system-level change in the start path. If the tunnel went
+    // connecting -> disconnected fast with it on, retry once
+    // without it instead of leaving the user with no tunnel at
+    // all; the retry result carries a warning so the downgrade
+    // is never silent. Save/permission errors and timeouts do
+    // not retry (a second save would re-prompt for VPN consent,
+    // and a timeout already burned the whole budget).
+    let killSwitchWasOn = (args["includeAllNetworks"] as? Bool ?? true)
+      && ((args["excludedRoutes"] as? [Any])?
+        .compactMap { $0 as? String }
+        .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        .isEmpty ?? true)
+    guard killSwitchWasOn, first.droppedAfterConnecting else {
+      return first.result
+    }
+    let retry = await startTunnelAttempt(args, killSwitchOverride: false)
+    var result = retry.result
+    if result["ok"] as? Bool == true {
+      result["warning"] = "全流量锁定（kill switch）开启时隧道被系统断开，"
+        + "已自动关闭锁定重试并成功连接；本次连接期间切网/重连可能"
+        + "有短暂直连窗口。可在排除页关掉锁定避免每次重试。"
+    }
+    return result
+  }
+
+  private func startTunnelAttempt(
+    _ args: [String: Any], killSwitchOverride: Bool?
+  ) async -> (result: [String: Any], droppedAfterConnecting: Bool) {
     let yaml = args["configYAML"] as? String ?? ""
-    guard !yaml.isEmpty else { return ["ok": false, "error": "配置为空"] }
+    guard !yaml.isEmpty else {
+      return (["ok": false, "error": "配置为空"], false)
+    }
     guard yaml.utf8.count <= 8_000_000 else {
-      return ["ok": false, "error": "配置过大（超过 8MB），请精简规则"]
+      return (["ok": false, "error": "配置过大（超过 8MB），请精简规则"], false)
     }
     var managerRef: NETunnelProviderManager?
     do {
@@ -489,9 +522,9 @@ import UIKit
           $0 == .disconnected || $0 == .invalid
         }
         guard status == .disconnected || status == .invalid else {
-          return await failure(
+          return (await failure(
             "旧隧道未能停止（当前状态 \(statusName(status))），请稍后重试",
-            connection: manager.connection)
+            connection: manager.connection), false)
         }
       }
       let proto = NETunnelProviderProtocol()
@@ -531,7 +564,8 @@ import UIKit
       // state goes to the extension for status/logs and back in the
       // start result). excludedDomains are unaffected (DIRECT rules
       // inside the tunnel).
-      let killSwitchRequested = args["includeAllNetworks"] as? Bool ?? true
+      let killSwitchRequested = killSwitchOverride
+        ?? (args["includeAllNetworks"] as? Bool ?? true)
       let excludedRouteCount = (args["excludedRoutes"] as? [Any])?
         .compactMap { $0 as? String }
         .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -564,7 +598,13 @@ import UIKit
       // .disconnected after .connecting (or still disconnected after a
       // short grace period) is a failure; surface lastDisconnectError.
       var sawConnecting = false
-      let deadline = Date().addingTimeInterval(30)
+      // Cold start budget: geo seeding + core start + profile
+      // apply (HTTP providers may fetch) all happen before the
+      // extension calls its NE completion handler. The old 30s
+      // deadline raced Dart's identical 30s timeout and then
+      // stopped a still-connecting tunnel, so a slow-but-healthy
+      // start could never succeed. Dart now waits 120s.
+      let deadline = Date().addingTimeInterval(110)
       let graceDeadline = Date().addingTimeInterval(3)
       while Date() < deadline {
         switch manager.connection.status {
@@ -578,17 +618,21 @@ import UIKit
               + "（kill switch）不生效：系统在锁定开启时忽略排除路由，"
               + "两者只能选一。清空排除路由后锁定自动恢复。"
           }
-          return result
+          return (result, false)
         case .connecting, .reasserting:
           sawConnecting = true
         case .invalid:
-          return await failure(
+          var invalid = await failure(
             "隧道配置无效（invalid），请检查 VPN 配置后重试",
             connection: manager.connection)
+          invalid["startupLogs"] = await fetchStartupLogs(manager)
+          return (invalid, sawConnecting)
         case .disconnected:
           if sawConnecting || Date() > graceDeadline {
-            return await failure(
+            var dropped = await failure(
               "隧道开启失败（已断开）", connection: manager.connection)
+            dropped["startupLogs"] = await fetchStartupLogs(manager)
+            return (dropped, sawConnecting)
           }
         case .disconnecting:
           break  // failing; wait for .disconnected to fetch the error
@@ -597,13 +641,22 @@ import UIKit
         }
         try? await Task.sleep(nanoseconds: 150_000_000)
       }
-      // Timed out: do not leave a half-open tunnel behind a failure result.
-      manager.connection.stopVPNTunnel()
-      return await failure(
-        "隧道开启超时（30 秒内未连接，当前状态 \(statusName(manager.connection.status))）",
+      // Timed out while still connecting: do NOT stop the tunnel
+      // here. Killing it at an arbitrary deadline is what made
+      // slow starts unrecoverable; the extension may still finish
+      // (engineStatus polls reconcile _running), and the user can
+      // stop it explicitly. Attach whatever startup tail is
+      // reachable so the logs page is not blank.
+      var timedOut = await failure(
+        "隧道开启超时（110 秒内未连接，当前状态 \(statusName(manager.connection.status))；"
+          + "隧道可能仍在连接中，可稍后查看状态或手动停止）",
         connection: manager.connection)
+      timedOut["startupLogs"] = await fetchStartupLogs(manager)
+      return (timedOut, false)
     } catch {
-      return await failure(error.localizedDescription, connection: managerRef?.connection)
+      return (await failure(
+        error.localizedDescription, connection: managerRef?.connection),
+        false)
     }
   }
 
@@ -631,6 +684,51 @@ import UIKit
       connection: manager.connection)
   }
 
+  /// One provider message with a hard timeout. sendProviderMessage
+  /// has no timeout of its own: against a hung or just-died
+  /// extension its completion may never fire, which used to leak
+  /// the Dart future (and the serialized start chain behind it)
+  /// forever. Returns nil on throw / timeout / non-object reply.
+  private func providerMessage(
+    _ session: NETunnelProviderSession, _ args: [String: Any],
+    timeout: TimeInterval
+  ) async -> [String: Any]? {
+    guard let data = try? JSONSerialization.data(withJSONObject: args)
+    else { return nil }
+    return await withCheckedContinuation { cont in
+      let box = ProviderReplyBox(cont)
+      do {
+        try session.sendProviderMessage(data) { response in
+          guard let response,
+                let object = try? JSONSerialization.jsonObject(
+                  with: response) as? [String: Any]
+          else { box.finish(nil); return }
+          box.finish(object)
+        }
+      } catch {
+        box.finish(nil)
+      }
+      DispatchQueue.global(qos: .utility)
+        .asyncAfter(deadline: .now() + timeout) { box.finish(nil) }
+    }
+  }
+
+  /// Best-effort startup tail from a failing extension, attached
+  /// to the start result so Dart can show it on the logs page.
+  /// After disconnect the provider process may already be gone;
+  /// the short timeout keeps that from delaying the failure.
+  private func fetchStartupLogs(
+    _ manager: NETunnelProviderManager
+  ) async -> [String] {
+    guard let session = manager.connection as? NETunnelProviderSession,
+          let reply = await providerMessage(
+            session, ["cmd": "logs", "limit": 50], timeout: 3)
+    else { return [] }
+    let lines = (reply["startupLogs"] as? [Any])
+      ?? (reply["logs"] as? [Any]) ?? []
+    return lines.compactMap { $0 as? String }.suffix(30).map { $0 }
+  }
+
   private func command(_ args: [String: Any]) async -> [String: Any] {
     guard let manager = await loadManager(),
           let session = manager.connection as? NETunnelProviderSession
@@ -641,23 +739,43 @@ import UIKit
     guard status == .connected || status == .reasserting
             || (probe && status == .connecting)
     else { return ["ok": false, "error": "隧道未连接（\(status.rawValue)）"] }
-    do {
-      let data = try JSONSerialization.data(withJSONObject: args)
-      let response: Data? = try await withCheckedThrowingContinuation { cont in
-        do {
-          try session.sendProviderMessage(data) { cont.resume(returning: $0) }
-        } catch {
-          cont.resume(throwing: error)
-        }
-      }
-      guard let response,
-            let object = try JSONSerialization.jsonObject(with: response)
-              as? [String: Any]
-      else { return ["ok": false, "error": "扩展无响应"] }
-      return object
-    } catch {
-      return ["ok": false, "error": error.localizedDescription]
+    // Swift-side timeout stays just under Dart's per-command
+    // budget so Dart gets an error map instead of its own
+    // timeout, and a hung extension cannot pile up futures.
+    let timeout: TimeInterval
+    if let ms = (args["timeout"] as? NSNumber)?.doubleValue, ms > 0 {
+      timeout = ms / 1000 + 10
+    } else if ["updateGeo", "updateProvider", "providerHealthCheck"]
+      .contains(cmd) {
+      timeout = 190
+    } else if cmd == "delay" {
+      timeout = 32
+    } else {
+      timeout = 12
     }
+    guard let object = await providerMessage(
+      session, args, timeout: timeout)
+    else { return ["ok": false, "error": "扩展无响应（\(cmd) 超时或已退出）"] }
+    return object
+  }
+}
+
+/// Resume-once box for providerMessage's reply/timeout race.
+private final class ProviderReplyBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var done = false
+  private let cont: CheckedContinuation<[String: Any]?, Never>
+
+  init(_ cont: CheckedContinuation<[String: Any]?, Never>) {
+    self.cont = cont
+  }
+
+  func finish(_ value: [String: Any]?) {
+    lock.lock()
+    if done { lock.unlock(); return }
+    done = true
+    lock.unlock()
+    cont.resume(returning: value)
   }
 }
 

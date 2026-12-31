@@ -112,6 +112,15 @@ class _IosCoreApi implements CoreApi {
   // lastError carries why. Refreshed by every engineStatus() poll.
   int? _configLevel;
   String? _statusError;
+  // Last start failure, kept for the logs page: once the tunnel is
+  // disconnected the extension command channel is unreachable
+  // (AppDelegate gates command on connected/connecting and the
+  // provider process may already be gone), so without this the
+  // logs page shows nothing exactly when start fails. Lines are
+  // the failure text plus any startup tail AppDelegate managed to
+  // fetch from the extension before it went away.
+  List<String> _lastStartFailureLines = const [];
+  int _lastStartFailureAt = 0;
   int _seq = 0;
   String _home = '';
 
@@ -305,21 +314,68 @@ class _IosCoreApi implements CoreApi {
   /// Gate for delay/probe calls, from the cached status snapshot
   /// (no per-probe engineStatus round trip: a 32-node sweep used to
   /// fire 32 status polls at the extension before testing).
+  /// tunnel_off/config_not_effective are not core_unavailable: the
+  /// upstream delay sweep treats core_unavailable as a silent cancel
+  /// (debug log only), so a VPN-off test used to end with no prompt
+  /// and stale red readings. The overlay patch in apply_overlay.py
+  /// turns these two codes into one visible banner per sweep.
   void _requireEffectiveConfig(String action) {
     if (!_running) {
       throw CoreMethodException(
-        code: 'core_unavailable',
-        message: '隧道未运行，无法$action',
+        code: 'tunnel_off',
+        message: 'VPN 未开启，请先开启 VPN 再$action',
       );
     }
     if (_configLevel == 0) {
       throw CoreMethodException(
-        code: 'core_unavailable',
+        code: 'config_not_effective',
         message:
-            '配置未生效（隧道以空配置保活），无法$action'
+            '配置未生效，无法$action，请关闭后重新开启 VPN'
             '${_statusError == null ? '' : '：$_statusError'}',
       );
     }
+  }
+
+  Future<void>? _probeStatusRefresh;
+  DateTime? _probeStatusRefreshedAt;
+
+  /// Refresh the cached running flag before a delay probe, coalesced
+  /// across a sweep: _running goes stale when the VPN is turned off
+  /// outside the app (system Settings, another VPN), and the gate
+  /// above would then let probes through to fail as red node
+  /// readings. While off this always re-checks (the status command
+  /// fails fast in the app process, never reaching the extension),
+  /// so turning the VPN on and testing right away is not blocked by
+  /// a cached off; while on, one refresh covers a 2s sweep window.
+  Future<void> _refreshStatusForProbe() async {
+    final refreshedAt = _probeStatusRefreshedAt;
+    if (_running &&
+        refreshedAt != null &&
+        DateTime.now().difference(refreshedAt) <
+            const Duration(seconds: 2)) {
+      return;
+    }
+    var refresh = _probeStatusRefresh;
+    if (refresh == null) {
+      refresh = engineStatus().then<void>((_) {});
+      _probeStatusRefresh = refresh;
+      unawaited(
+        refresh.then<void>(
+          (_) {
+            if (identical(_probeStatusRefresh, refresh)) {
+              _probeStatusRefresh = null;
+            }
+          },
+          onError: (_) {
+            if (identical(_probeStatusRefresh, refresh)) {
+              _probeStatusRefresh = null;
+            }
+          },
+        ),
+      );
+    }
+    await refresh;
+    _probeStatusRefreshedAt = DateTime.now();
   }
 
   @override
@@ -358,6 +414,15 @@ class _IosCoreApi implements CoreApi {
     message: 'iOS 不支持 Tailscale',
   );
 
+  void _recordStartFailure(String error, List<String> startupTail) {
+    _lastStartFailureAt = DateTime.now().millisecondsSinceEpoch;
+    _lastStartFailureLines = [
+      for (final line in startupTail)
+        if (line.trim().isNotEmpty) line,
+      '隧道开启失败：$error',
+    ];
+  }
+
   @override
   Future<void> startEngine() => _serialized(_startEngine);
 
@@ -370,9 +435,15 @@ class _IosCoreApi implements CoreApi {
       );
     }
     final settings = await IosTunnelSettings.load();
-    // A hung extension must not hang the lifecycle queue forever:
-    // start/stop answer within the timeout or fail as unavailable,
-    // and engineStatus re-reads the truth afterwards.
+    // A hung extension must not hang the lifecycle queue forever,
+    // but the budget must cover a real cold start: the extension
+    // seeds geo files, starts the core, applies the profile
+    // (HTTP providers may fetch) and only then calls the NE
+    // completion handler. The old 30s here raced AppDelegate's
+    // own 30s deadline, which then stopped a still-connecting
+    // tunnel — a slow-but-healthy start could never succeed and
+    // left no reachable logs behind. AppDelegate now waits up
+    // to 110s; keep headroom above it.
     final Map<String, Object?>? result;
     try {
       result = await _channel
@@ -384,20 +455,28 @@ class _IosCoreApi implements CoreApi {
             'settings': _settingsCache,
             ...settings,
           })
-          .timeout(const Duration(seconds: 30));
+          .timeout(const Duration(seconds: 120));
     } on TimeoutException {
       await engineStatus();
+      _recordStartFailure('隧道开启超时（120 秒内未连接）', const []);
       throw const CoreMethodException(
         code: 'core_unavailable',
         message: '隧道开启超时',
       );
     }
     if (result?['ok'] != true) {
+      final error = '${result?['error'] ?? '隧道开启失败'}';
+      final tail = result?['startupLogs'];
+      _recordStartFailure(error, [
+        if (tail is List)
+          for (final line in tail) '$line',
+      ]);
       throw CoreMethodException(
         code: 'core_unavailable',
-        message: '${result?['error'] ?? '隧道开启失败'}',
+        message: error,
       );
     }
+    _lastStartFailureLines = const [];
     _running = true;
     // New run, new totals. Queued unacked batches from the old run stay
     // queued (their deltas were already snapshotted); only the bases
@@ -1299,7 +1378,11 @@ class _IosCoreApi implements CoreApi {
     Future<void>? abort,
   }) async {
     // A fabricated -2 reads as "node unreachable"; the truth may be
-    // the tunnel is off or the config never took effect.
+    // the tunnel is off or the config never took effect. Refresh
+    // first: _running is stale if the VPN was turned off outside
+    // the app, and the throw must say "turn the VPN on", not paint
+    // every node red.
+    await _refreshStatusForProbe();
     _requireEffectiveConfig('测速');
     final testUrl = (url == null || url.isEmpty)
         ? 'https://www.gstatic.com/generate_204'
@@ -1309,12 +1392,35 @@ class _IosCoreApi implements CoreApi {
       // No blind retry: a failed probe retried instantly doubles
       // extension load and usually fails the same way; the error
       // surfaces to the caller instead.
-      final map = await _cmd('delay', {
-        'name': proxy,
-        'url': testUrl,
-        'timeout': timeout ?? 8000,
-      }, const Duration(seconds: 35));
+      final Map<String, Object?> map;
+      try {
+        map = await _cmd('delay', {
+          'name': proxy,
+          'url': testUrl,
+          'timeout': timeout ?? 8000,
+        }, const Duration(seconds: 35));
+      } on CoreMethodException catch (e) {
+        // Turned off mid-sweep: the app process refuses the command
+        // before it reaches the extension. Same prompt as the gate,
+        // not a per-node failure.
+        if (e.message.contains('隧道未连接') ||
+            e.message.contains('隧道未配置')) {
+          _running = false;
+          throw const CoreMethodException(
+            code: 'tunnel_off',
+            message: 'VPN 未开启，请先开启 VPN 再测速',
+          );
+        }
+        rethrow;
+      }
       final error = map['error'];
+      if (error is String && error.contains('扩展已停止')) {
+        _running = false;
+        throw const CoreMethodException(
+          code: 'tunnel_off',
+          message: 'VPN 未开启，请先开启 VPN 再测速',
+        );
+      }
       if (error is String && error.isNotEmpty) {
         // Record why, per node: the -2 reading alone used to be
         // indistinguishable from a dead node. Not thrown when a
@@ -2802,12 +2908,39 @@ class _IosCoreApi implements CoreApi {
     // not be swallowed, and the same text at another level is a
     // different line.
     var previous = <String, int>{};
+    var shownFailureAt = 0;
     final minSeverity = _logSeverity(level.name) ?? 0;
     while (true) {
       final map = await _cmdOrNull('logs', {'level': level.name});
       final out = <LogEntry>[];
+      // Start failure lines first, once per failure: when the
+      // tunnel never connected the logs command above returns
+      // null (disconnected gate), and this is the only output
+      // the logs page would otherwise never get.
+      if (_lastStartFailureAt != 0 &&
+          _lastStartFailureAt != shownFailureAt &&
+          minSeverity < 4) {
+        shownFailureAt = _lastStartFailureAt;
+        for (final line in _lastStartFailureLines) {
+          out.add(
+            LogEntry(
+              level: 'error',
+              time: _lastStartFailureAt,
+              text: line,
+            ),
+          );
+        }
+      }
       final current = <String, int>{};
-      final logs = map?['logs'];
+      // Structured startup entries are the fallback when the core
+      // ring is empty (extension up but core log stream not yet
+      // subscribed / already trimmed); when the ring has lines
+      // they already include the host startup lines, so merging
+      // both would double every startup line.
+      final ring = map?['logs'];
+      final logs = (ring is List && ring.isNotEmpty)
+          ? ring
+          : map?['startupEntries'];
       if (logs is List) {
         for (final e in logs) {
           String text;
@@ -2821,6 +2954,22 @@ class _IosCoreApi implements CoreApi {
             text = '$e';
             lvl = 'info';
             time = 0;
+            // Extension ring lines are "ISO8601 [level] text" (core)
+            // or "ISO8601 text" (host). Strip the stamp (keeping it
+            // as the entry time) so the same startup line dedups
+            // against its structured startupEntries twin instead of
+            // showing twice with a raw timestamp glued on.
+            final stamp = RegExp(
+              r'^(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)\s+',
+            ).firstMatch(text);
+            if (stamp != null) {
+              time =
+                  DateTime.tryParse(
+                    stamp.group(1)!,
+                  )?.millisecondsSinceEpoch ??
+                  0;
+              text = text.substring(stamp.end);
+            }
             final prefix = RegExp(
               r'^\[(debug|info|warn|warning|error|fatal|trace)\]\s*',
               caseSensitive: false,

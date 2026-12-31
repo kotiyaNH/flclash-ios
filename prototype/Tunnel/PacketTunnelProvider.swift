@@ -605,10 +605,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         //    降级期间无谓占用核心与扩展内存。订阅失败不拦启动。
         mark(.coreInit)
         _ = try await core.call(method: "core.init", params: ["home": home.path], timeout: 30)
-        await logCoreCapabilitiesAndValidate(profileFile: profileFile)
+        // capabilities/validate are pure diagnostics (non-fatal,
+        // log-only) but used to be awaited here with 10s+30s
+        // timeouts before config.apply even started — on a slow
+        // core that alone could eat the main app's whole start
+        // budget and get a healthy tunnel killed as "timed out".
+        // Run them after tun.start (see end of start()).
         mark(.subscribeStreams)
-        await subscribeStream(.log, generation: gen)
-        await subscribeStream(.engine, generation: gen)
+        // Concurrent: each subscribe can take two 10s attempts;
+        // serially that was up to 40s of start latency for two
+        // independent streams.
+        async let logSub: Void = self.subscribeStream(.log, generation: gen)
+        async let engineSub: Void = self.subscribeStream(.engine, generation: gen)
+        _ = await (logSub, engineSub)
 
         // 5. 应用配置（三级降级 + fallback 保活，永不因 apply 失败停隧道）：
         //    ①一级清洗 + selection ②无 selection ③aggressive 清洗
@@ -650,7 +659,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         for item in patchItems {
             do {
-                _ = try await core.call(method: "config.patch", params: item.patch, timeout: 15)
+                _ = try await core.call(method: "config.patch", params: item.patch, timeout: 6)
                 core.appendLog("启动设置已应用：\(item.key)")
             } catch {
                 addWarning("启动设置 \(item.key) 应用失败：\(error.localizedDescription)")
@@ -701,6 +710,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             + (failure == nil ? "" : "（带错误保活，见 lastError）"))
         // tun 起后再订 traffic/connection（log/engine 已订，重复订自动跳过）。
         await subscribeAllStreams(generation: gen)
+        // 诊断（capabilities/validate）挪到隧道已起之后异步跑：
+        // 只进启动日志，不再挡 startTunnel completion。
+        Task { [weak self] in
+            await self?.logCoreCapabilitiesAndValidate(profileFile: profileFile)
+        }
         startMemoryPressureMonitor()
         startPathMonitor()
         core.appendLog("隧道已启动（配置「\(name)」，模式 \(currentModeSnapshot() ?? "rule")，MTU \(mtuResult.mtu)，worker 实际 \(core.startedWorkerThreads ?? workerResult.threads)，双栈默认路由）")
