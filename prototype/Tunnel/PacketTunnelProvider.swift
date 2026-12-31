@@ -4024,7 +4024,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         stateLock.lock()
         defer { stateLock.unlock() }
         var status: [String: Any] = [
-            "running": tunRunning,
+            "running": tunRunning || core.isCoreStarted,
             "coreStarted": core.isCoreStarted,
             "name": profileName,
             "mtu": currentMTU,

@@ -1414,7 +1414,9 @@ class _IosCoreApi implements CoreApi {
     // the app, and the throw must say "turn the VPN on", not paint
     // every node red.
     await _refreshStatusForProbe();
-    _requireEffectiveConfig('测速');
+    if (!_running || _configLevel == 0) {
+      return _offlineDelay(proxy, url: url, timeout: timeout);
+    }
     final testUrl = (url == null || url.isEmpty)
         ? 'https://www.gstatic.com/generate_204'
         : url;
@@ -1480,6 +1482,62 @@ class _IosCoreApi implements CoreApi {
     } finally {
       _releaseDelaySlot();
     }
+  }
+
+
+  /// Offline delay: direct TCP connect to node server:port from
+  /// applied YAML (groups -> first member). No VPN needed.
+  Future<DelayResult> _offlineDelay(String proxy,
+      {String? url, int? timeout}) async {
+    final target = _nodeEndpoint(proxy);
+    final testUrl = (url == null || url.isEmpty)
+        ? 'https://www.gstatic.com/generate_204' : url;
+    if (target == null) {
+      final r = DelayResult(name: proxy, url: testUrl, value: -2);
+      _delayErrors[proxy] = '离线测速：配置中找不到节点 $proxy 的服务器地址';
+      _seedDelay(r); return r;
+    }
+    final sw = Stopwatch()..start();
+    try {
+      final socket = await Socket.connect(target.$1, target.$2,
+          timeout: Duration(milliseconds: timeout ?? 8000));
+      sw.stop(); socket.destroy();
+      final r = DelayResult(name: proxy, url: testUrl,
+          value: sw.elapsedMilliseconds);
+      _delayErrors.remove(proxy); _seedDelay(r); return r;
+    } on TimeoutException {
+      final r = DelayResult(name: proxy, url: testUrl, value: -1);
+      _seedDelay(r); return r;
+    } catch (e) {
+      final r = DelayResult(name: proxy, url: testUrl, value: -2);
+      _delayErrors[proxy] = '离线测速失败：$e';
+      _seedDelay(r); return r;
+    }
+  }
+
+  (String, int)? _nodeEndpoint(String name, [int depth = 0]) {
+    if (depth > 8 || _yaml.isEmpty) return null;
+    try {
+      final doc = yaml_codec.loadPlainYaml(_yaml);
+      if (doc is! Map) return null;
+      for (final p in (doc['proxies'] as List? ?? const [])) {
+        if (p is Map && '${p['name']}' == name) {
+          final server = '${p['server'] ?? ''}';
+          final port = p['port'] is num ? (p['port'] as num).toInt()
+              : int.tryParse('${p['port']}');
+          if (server.isNotEmpty && port != null) return (server, port);
+        }
+      }
+      for (final g in (doc['proxy-groups'] as List? ?? const [])) {
+        if (g is Map && '${g['name']}' == name) {
+          for (final m in (g['proxies'] as List? ?? const [])) {
+            final ep = _nodeEndpoint('$m', depth + 1);
+            if (ep != null) return ep;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   @override
@@ -3120,6 +3178,7 @@ class _IosCoreApi implements CoreApi {
     required int timeout,
     Duration? guard,
   }) async {
+    await _refreshStatusForProbe();
     _requireEffectiveConfig('出口 IP 探测');
     final map = await _cmd('probeOutboundIp', {
       'proxy': proxy,
@@ -3154,6 +3213,7 @@ class _IosCoreApi implements CoreApi {
     required int timeout,
     Duration? guard,
   }) async {
+    await _refreshStatusForProbe();
     _requireEffectiveConfig('服务检测');
     final map = await _cmd('probeServices', {
       'proxy': proxy,
