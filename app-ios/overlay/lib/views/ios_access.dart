@@ -31,6 +31,7 @@ class _IosAccessViewState extends State<IosAccessView> {
   bool _touched = false;
   bool _loaded = false;
   String _query = '';
+  Set<String> _setCache = const {};
   late final AppBarSearchState _searchState = AppBarSearchState(
     onSearch: (value) {
       if (mounted) setState(() => _query = value);
@@ -179,9 +180,15 @@ class _IosAccessViewState extends State<IosAccessView> {
     ('中国电信', ['189.cn','chinatelecom.com.cn'], 0xFF004B8D),
   ];
 
-  Set<String> get _domainSet => _domains
-      .split('\n').map((e) => e.trim().toLowerCase())
-      .where((e) => e.isNotEmpty).toSet();
+  String _setKey = '\u0000';
+  Set<String> get _domainSet {
+    if (_setKey != _domains) {
+      _setKey = _domains;
+      _setCache = _domains.split('\n').map((e) => e.trim().toLowerCase())
+          .where((e) => e.isNotEmpty).toSet();
+    }
+    return _setCache;
+  }
 
   int get _selectedCount =>
       _apps.where((a) => a.$2.every(_domainSet.contains)).length;
@@ -225,18 +232,18 @@ class _IosAccessViewState extends State<IosAccessView> {
         ? const Color(0xFF1A1A1A)
         : const Color(0xFFFFFFFF);
     return Container(
-      width: 44,
-      height: 44,
+      width: 40,
+      height: 40,
       alignment: Alignment.center,
       decoration: BoxDecoration(
         color: color,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
       ),
       child: Text(
         name.substring(0, 1),
         style: TextStyle(
           color: foreground,
-          fontSize: 20,
+          fontSize: 17,
           fontWeight: FontWeight.w600,
         ),
       ),
@@ -247,9 +254,8 @@ class _IosAccessViewState extends State<IosAccessView> {
   Widget build(BuildContext context) {
     final colorScheme = context.colorScheme;
     final visible = _visibleApps;
-    final domainSet = _domainSet;
     final allVisibleSelected = visible.isNotEmpty &&
-        visible.every((app) => app.$2.every(domainSet.contains));
+        visible.every((app) => app.$2.every(_domainSet.contains));
     final selectAllAction = _enabled
         ? IconButtonData(
             glyph: allVisibleSelected
@@ -303,13 +309,16 @@ class _IosAccessViewState extends State<IosAccessView> {
             ],
           ),
         ),
-        body: ListView(
-          cacheExtent: 360,
+        body: ListView.builder(
           padding: EdgeInsets.only(
             top: context.contentTopPadding,
             bottom: context.bottomInset,
           ),
-          children: [
+          itemExtentBuilder: (i, _) => i >= 1 && i <= visible.length ? 64 : null,
+          itemCount: (visible.isEmpty ? 1 : visible.length) + 7,
+          itemBuilder: (context, index) {
+            if (index == 0) {
+              return
             ListItem.toggle(
               title: const Text('启用排除'),
               subtitle: const Text('关闭时勾选保留，不注入排除域名'),
@@ -318,53 +327,53 @@ class _IosAccessViewState extends State<IosAccessView> {
                 setState(() { _enabled = v; _touched = true; });
                 unawaited(_persist());
               },
-            ),
-            if (visible.isEmpty)
-              const Padding(
-                padding: EdgeInsets.fromLTRB(16, 24, 16, 24),
-                child: Text('没有匹配的应用'),
-              ),
-            for (final (name, domains, color) in visible)
-              RepaintBoundary(
-                child: SizedBox(
-                height: 68,
-                child: IgnorePointer(
-                  ignoring: !_enabled,
-                    child: ListItem.checkbox(
-                      leading: _avatar(name, color),
-                      title: Text(name,
-                          style: const TextStyle(overflow: TextOverflow.ellipsis),
-                          maxLines: 1),
-                      subtitle: Text(domains.length > 1 ? '${domains.first} 等 ${domains.length} 个域名' : domains.first,
-                          style: const TextStyle(overflow: TextOverflow.ellipsis),
-                          maxLines: 1),
-                      value: domains.every(domainSet.contains),
-                      onChanged: (v) => _toggleApp(domains, v),
-                    ),
+              );
+            }
+            if (index <= visible.length) {
+              if (visible.isEmpty) {
+                return const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 24, 16, 24),
+                  child: Text('没有匹配的应用'),
+                );
+              }
+              final (name, domains, color) = visible[index - 1];
+              return IgnorePointer(
+                ignoring: !_enabled,
+                child: ListItem.checkbox(
+                  leading: _avatar(name, color),
+                  title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(domains.first, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  value: domains.every(_domainSet.contains),
+                  onChanged: (v) => _toggleApp(domains, v),
                 ),
-                ),
-              ),
-            ListItem.toggle(
+              );
+            }
+            switch (index - (visible.isEmpty ? 1 : visible.length)) {
+              case 1:
+                return ListItem.toggle(
               title: const Text('全流量锁定（防泄漏）'),
               subtitle: const Text('填了排除路由时锁定让步'),
               value: _killSwitch,
               onChanged: (v) { setState(() => _killSwitch = v); unawaited(_persist()); },
-            ),
-            ListItem<String>.options(
+                );
+              case 2:
+                return ListItem<String>.options(
               title: const Text('DNS 模式'),
               options: const ['fake-ip', 'redir-host', 'off'],
               value: _dnsMode,
               textBuilder: (v) => v,
               onChanged: (v) { setState(() => _dnsMode = v); unawaited(_persist()); },
-            ),
-            ListItem<int>.options(
+                );
+              case 3:
+                return ListItem<int>.options(
               title: const Text('MTU'),
               options: const [1280, 1400, 1500],
               value: _mtu,
               textBuilder: (v) => '$v',
               onChanged: (v) { setState(() => _mtu = v); unawaited(_persist()); },
-            ),
-            ListItem.input(
+                );
+              case 4:
+                return ListItem.input(
               title: const Text('排除路由（CIDR）'),
               subtitle: Text(_routes.isEmpty ? '未填，逗号分隔' : _routes,
                   maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -380,8 +389,9 @@ class _IosAccessViewState extends State<IosAccessView> {
                     .map((e) => e.trim()).where((e) => e.isNotEmpty).join('\n'));
                 unawaited(_persist());
               },
-            ),
-            ListItem.input(
+                );
+              case 5:
+                return ListItem.input(
               title: const Text('排除域名（手动）'),
               subtitle: Text(_domains.isEmpty ? '未填，逗号分隔' : _domains.replaceAll('\n', '、'),
                   maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -401,19 +411,23 @@ class _IosAccessViewState extends State<IosAccessView> {
                 });
                 unawaited(_persist());
               },
-            ),
+                );
             // Install identity: every CI build stamps IOS_BUILD (the
             // workflow run number, also CFBundleVersion). Sideload
             // caches keyed on the old fixed version/filename once
             // left a stale binary on device while the IPA already
             // carried new code; this row proves which build runs.
-            const ListItem(
+              case 6:
+                return const ListItem(
               title: Text('iOS 构建号'),
               subtitle: Text(
                 '#${String.fromEnvironment('IOS_BUILD', defaultValue: 'dev')}',
               ),
-            ),
-          ],
+                );
+              default:
+                return const SizedBox.shrink();
+            }
+          },
         ),
       ),
     );
