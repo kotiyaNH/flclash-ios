@@ -306,8 +306,19 @@ class _IosCoreApi implements CoreApi {
 
   @override
   Future<EngineStatus> engineStatus() async {
+    // NE connection state is ground truth: extension status can
+    // lag/report coreStarted after NE dropped, inverting the UI
+    // toggle (off shown on, tap-to-close actually starts).
+    Map<String, Object?>? ne;
+    try {
+      ne = await _channel.invokeMapMethod<String, Object?>('neStatus');
+    } catch (_) {}
+    final neState = ne?['status'] as String?;
     final status = await _cmdOrNull('status');
-    final running = status?['running'] == true;
+    final running = (neState == 'disconnected' || neState == 'invalid' ||
+            neState == 'disconnecting')
+        ? false
+        : status?['running'] == true;
     _running = running;
     _configLevel = status?['configLevel'] is num
         ? _int(status?['configLevel'])
@@ -460,6 +471,7 @@ class _IosCoreApi implements CoreApi {
   Future<void> startEngine() => _serialized(_startEngine);
 
   Future<void> _startEngine() async {
+    await engineStatus();
     if (_running) return;
     if (_yaml.isEmpty) {
       throw const CoreMethodException(
@@ -539,6 +551,7 @@ class _IosCoreApi implements CoreApi {
   });
 
   Future<void> _stopEngine() async {
+    await engineStatus();
     // Snapshot the run's remaining delta before the totals vanish with
     // the extension; it queues behind any unacked batch.
     if (_running) {

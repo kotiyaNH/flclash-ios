@@ -42,6 +42,7 @@ import UIKit
   private let diagLimit = 200
   private var statusObserver: NSObjectProtocol?
   private var startInProgress = false
+  private var stopInProgress = false
   private var lastObservedStatus: NEVPNStatus?
 
   // Home-screen quick actions (long-press icon). Labels arrive from Dart
@@ -202,6 +203,13 @@ import UIKit
         case "command":
           let args = call.arguments as? [String: Any] ?? [:]
           Task { result(await self.command(args)) }
+        case "neStatus":
+          Task {
+            let m = await self.loadManager()
+            let st = m?.connection.status ?? .invalid
+            result(["status": self.statusName(st),
+                    "running": st == .connected || st == .reasserting])
+          }
         case "interfaceTraffic":
           result(self.interfaceTraffic())
         case "diagnosticLogs":
@@ -524,7 +532,7 @@ import UIKit
             // Disconnected outside our own start attempt usually
             // means another VPN took over (iOS allows one) or the
             // system stopped us: warning, not a scary error banner.
-            let lvl = self.startInProgress ? "error" : "warning"
+            let lvl = (self.startInProgress && !self.stopInProgress) ? "error" : "warning"
             self.appendDiagLog("VPN 状态变化：\(name)（\(err)）", level: lvl)
           } else {
             self.appendDiagLog("VPN 状态变化：\(name)", level: "warning")
@@ -806,6 +814,8 @@ import UIKit
   }
 
   private func stopTunnelSerial() async -> [String: Any] {
+    stopInProgress = true
+    defer { stopInProgress = false }
     guard let manager = await loadManager() else {
       return ["ok": true, "status": "disconnected"]
     }
