@@ -1,4 +1,5 @@
 import AppIntents
+import Darwin
 import Flutter
 import Network
 import NetworkExtension
@@ -200,6 +201,8 @@ import UIKit
         case "command":
           let args = call.arguments as? [String: Any] ?? [:]
           Task { result(await self.command(args)) }
+        case "interfaceTraffic":
+          result(self.interfaceTraffic())
         case "diagnosticLogs":
           let args = call.arguments as? [String: Any] ?? [:]
           let since = (args["sinceSeq"] as? NSNumber)?.intValue ?? 0
@@ -858,6 +861,26 @@ import UIKit
     let lines = (reply["startupLogs"] as? [Any])
       ?? (reply["logs"] as? [Any]) ?? []
     return lines.compactMap { $0 as? String }.suffix(30).map { $0 }
+  }
+
+  private func interfaceTraffic() -> [String: Any] {
+    var totalUp: UInt64 = 0
+    var totalDown: UInt64 = 0
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    if getifaddrs(&ifaddr) == 0 {
+      var ptr = ifaddr
+      while let cur = ptr {
+        let name = String(cString: cur.pointee.ifa_name)
+        if name.hasPrefix("utun"), let data = cur.pointee.ifa_data {
+          let ifData = data.assumingMemoryBound(to: if_data.self).pointee
+          totalUp += UInt64(ifData.ifi_obytes)
+          totalDown += UInt64(ifData.ifi_ibytes)
+        }
+        ptr = cur.pointee.ifa_next
+      }
+      freeifaddrs(ifaddr)
+    }
+    return ["totalUp": NSNumber(value: totalUp), "totalDown": NSNumber(value: totalDown)]
   }
 
   private func command(_ args: [String: Any]) async -> [String: Any] {

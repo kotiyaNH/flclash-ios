@@ -1965,6 +1965,21 @@ class _IosCoreApi implements CoreApi {
     );
   }
 
+  Future<(int, int)?> _interfaceTraffic() async {
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'interfaceTraffic',
+      );
+      if (raw == null) return null;
+      final up = _int(raw['totalUp']);
+      final down = _int(raw['totalDown']);
+      if (up == 0 && down == 0) return null;
+      return (up, down);
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   Stream<TrafficSample> watchTraffic({
     int? intervalMs,
@@ -1986,6 +2001,29 @@ class _IosCoreApi implements CoreApi {
       // than a fake all-zero feed. Throwing here would kill the
       // upstream subscription on a transient gap.
       if (map == null || map['hasSample'] == false) {
+        // Extension traffic.watch may never sample; fall back to
+        // utun interface byte counters from the app process.
+        final iface = await _interfaceTraffic();
+        if (iface != null) {
+          final now = DateTime.now();
+          final seconds = now.difference(prevAt).inMilliseconds / 1000;
+          int rate(int total, int? prev) => prev == null || seconds <= 0 || total < prev
+              ? 0
+              : ((total - prev) / seconds).round();
+          final sample = TrafficSample(
+            up: rate(iface.$1, prevProxyUp),
+            down: rate(iface.$2, prevProxyDown),
+            totalUp: iface.$1,
+            totalDown: iface.$2,
+          );
+          prevProxyUp = iface.$1;
+          prevProxyDown = iface.$2;
+          prevAt = now;
+          if (!changesOnly || last == null || sample.up != last.up || sample.down != last.down || sample.totalUp != last.totalUp || sample.totalDown != last.totalDown) {
+            last = sample;
+            yield sample;
+          }
+        }
         await Future<void>.delayed(
           Duration(
             milliseconds: (intervalMs ?? 1000).clamp(200, 60000).toInt(),
@@ -3170,6 +3208,53 @@ class _IosCoreApi implements CoreApi {
         .where((events) => events.isNotEmpty);
   }
 
+  Future<OutboundIp> _directOutboundIp(List<String> urls, int timeout) async {
+    final candidates = urls.isEmpty
+        ? const ['https://ipapi.co/json/', 'https://ipinfo.io/json']
+        : urls;
+    Object? lastError;
+    for (final url in candidates) {
+      final client = HttpClient()
+        ..connectionTimeout = Duration(milliseconds: timeout);
+      final sw = Stopwatch()..start();
+      try {
+        final req = await client
+            .getUrl(Uri.parse(url))
+            .timeout(Duration(milliseconds: timeout));
+        req.headers.set(HttpHeaders.userAgentHeader, 'FlClash iOS');
+        final resp = await req.close().timeout(
+              Duration(milliseconds: timeout),
+            );
+        final body = await resp.transform(utf8.decoder).join().timeout(
+              Duration(milliseconds: timeout),
+            );
+        if (resp.statusCode >= 200 && resp.statusCode < 300 && body.isNotEmpty) {
+          return OutboundIp.fromJson({
+            'url': url,
+            'body': body,
+            'delay': sw.elapsedMilliseconds,
+            'chains': <String>[],
+            'error': null,
+            'route': _running ? 'tunnel' : 'direct',
+            'reused': false,
+            'epoch': 0,
+            'version': 0,
+            'running': _running,
+          });
+        }
+        lastError = 'HTTP ${resp.statusCode}';
+      } catch (e) {
+        lastError = e;
+      } finally {
+        client.close(force: true);
+      }
+    }
+    throw CoreMethodException(
+      code: 'core_unavailable',
+      message: '出口 IP 探测失败：$lastError',
+    );
+  }
+
   @override
   Future<OutboundIp> outboundIp(
     String proxy,
@@ -3179,13 +3264,29 @@ class _IosCoreApi implements CoreApi {
     Duration? guard,
   }) async {
     await _refreshStatusForProbe();
-    _requireEffectiveConfig('出口 IP 探测');
-    final map = await _cmd('probeOutboundIp', {
+    // Direct probe from the app process: VPN off shows the real
+    // (China) exit, VPN on app traffic rides the tunnel and shows
+    // the node exit. Extension RPC probe kept as first try only
+    // when running; its failure must not blank the dashboard.
+    if (!_running || _configLevel == 0) {
+      return _directOutboundIp(urls, timeout);
+    }
+    Map<String, Object?> map;
+    try {
+      map = await _cmd('probeOutboundIp', {
       'proxy': proxy,
       'urls': urls,
       'timeout': timeout,
       'reuse': ?reuse,
-    }, guard ?? Duration(milliseconds: timeout + 15000));
+      }, guard ?? Duration(milliseconds: timeout + 15000));
+      if ('${map['body'] ?? ''}'.isEmpty) {
+        return _directOutboundIp(urls, timeout);
+      }
+    } catch (e) {
+      _logDiag('warning', 'extension probe failed, direct fallback: $e',
+          throttleKey: 'probe-fallback');
+      return _directOutboundIp(urls, timeout);
+    }
     // Core shape is OutboundIp.fromJson's, stamp flattened at the
     // top level; fill the required fields defensively so a partial
     // reply reads as a failed probe, not a cast crash.
@@ -3214,7 +3315,7 @@ class _IosCoreApi implements CoreApi {
     Duration? guard,
   }) async {
     await _refreshStatusForProbe();
-    _requireEffectiveConfig('服务检测');
+    if (!_running || _configLevel == 0) return const [];
     final map = await _cmd('probeServices', {
       'proxy': proxy,
       'names': names,
