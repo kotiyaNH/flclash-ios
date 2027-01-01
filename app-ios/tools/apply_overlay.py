@@ -1171,9 +1171,18 @@ edit("lib/manager/core_manager.dart",
      "  }")
 
 
+# iOS: trustCoreRoots replaces system roots with core bundle asset;
+# incomplete asset makes every TLS cert invalid (subscription update).
+edit("lib/providers/http.dart",
+     "  static Future<void> trustCoreRoots() async {\n",
+     "  static Future<void> trustCoreRoots() async {\n"
+     "    if (Platform.isIOS) return;\n")
+
 if failures:
     print("\nFAILED anchors:")
     for f in failures:
         print(" -", f)
     sys.exit(1)
 print("overlay applied")
+
+
