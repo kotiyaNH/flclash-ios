@@ -26,7 +26,7 @@ class _IosAccessViewState extends State<IosAccessView> {
   String _domains = '';
   String _dnsMode = 'fake-ip';
   int _mtu = 1400;
-  bool _killSwitch = true;
+  bool _killSwitch = false;
   bool _enabled = true;
   bool _touched = false;
   bool _loaded = false;
@@ -67,7 +67,7 @@ class _IosAccessViewState extends State<IosAccessView> {
       _domains = domains;
       _dnsMode = const {'fake-ip','redir-host','off'}.contains(dnsMode) ? dnsMode! : 'fake-ip';
       _mtu = const {1280,1400,1500}.contains(mtu) ? mtu! : 1400;
-      _killSwitch = prefs.getBool(IosTunnelSettings.killSwitchKey) ?? true;
+      _killSwitch = prefs.getBool(IosTunnelSettings.killSwitchKey) ?? false;
       _enabled = prefs.getBool(IosTunnelSettings.accessEnabledKey) ?? true;
       _touched = touched || migrated;
       _loaded = true;

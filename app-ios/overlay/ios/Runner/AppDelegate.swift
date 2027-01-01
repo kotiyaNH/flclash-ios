@@ -724,6 +724,22 @@ import UIKit
       while Date() < deadline {
         switch manager.connection.status {
         case .connected:
+          // Stability window: #42 reached .connected then dropped
+          // ~1s later with NE internal error (kill switch on), so
+          // returning ok immediately hid the drop and the
+          // kill-switch retry never fired. Hold 8s; a drop here
+          // counts as droppedAfterConnecting.
+          let stableDeadline = Date().addingTimeInterval(8)
+          while Date() < stableDeadline {
+            if manager.connection.status == .disconnected
+                || manager.connection.status == .invalid {
+              var dropped = await failure(
+                "隧道连接后立即断开", connection: manager.connection)
+              dropped["startupLogs"] = await fetchStartupLogs(manager)
+              return (dropped, true)
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+          }
           var result: [String: Any] = [
             "ok": true, "status": "connected",
             "includeAllNetworks": includeAllNetworks,

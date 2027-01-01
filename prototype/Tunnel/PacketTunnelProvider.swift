@@ -708,7 +708,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 诊断（capabilities/validate）挪到隧道已起之后异步跑：
         // 只进启动日志，不再挡 startTunnel completion。
         Task { [weak self] in
-            await self?.logCoreCapabilitiesAndValidate(profileFile: profileFile)
+            await self?.logCoreCapabilitiesOnly()
             if let stats = try? await self?.core.call(method: "core.stats", params: [:], timeout: 3),
                let obj = Self.jsonDictionary(from: stats),
                let rss = Self.intValue(obj["rss"]) {
@@ -723,24 +723,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// core.init 后记录核心能力与配置校验结果（非致命，失败只记 warning）。
     /// capabilities 能确认核心实际支持的代理类型（anytls 等），validate 的
     /// issues 能在 apply 前就定位坏配置，两者都进启动日志供真机排查。
-    private func logCoreCapabilitiesAndValidate(profileFile: URL) async {
+    private func logCoreCapabilitiesOnly() async {
         do {
             let data = try await core.call(method: "core.capabilities", params: [:], timeout: 10)
             let text = String(data: data, encoding: .utf8) ?? "{}"
             appendStartupLine("core.capabilities：\(String(text.prefix(800)))")
         } catch {
             addWarning("core.capabilities 读取失败（非致命）：\(error.localizedDescription)")
-        }
-        do {
-            let data = try await core.call(
-                method: "config.validate",
-                params: ["profile": ["path": profileFile.path]],
-                timeout: 30
-            )
-            let text = String(data: data, encoding: .utf8) ?? "{}"
-            appendStartupLine("config.validate：\(String(text.prefix(800)))")
-        } catch {
-            addWarning("config.validate 失败（非致命，apply 时再判）：\(error.localizedDescription)")
         }
     }
 

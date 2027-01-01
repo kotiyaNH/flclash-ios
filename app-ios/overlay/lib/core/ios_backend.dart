@@ -69,7 +69,7 @@ class IosTunnelSettings {
   static const excludedRoutesKey = 'ios.excludedRoutes';
   static const excludedDomainsKey = 'ios.excludedDomains';
   static const mtuKey = 'ios.mtu';
-  static const killSwitchKey = 'ios.killSwitch';
+  static const killSwitchKey = 'ios.killSwitch.v2';
   static const accessEnabledKey = 'ios.accessEnabled';
   static const accessTouchedKey = 'ios.accessTouched';
 
@@ -92,7 +92,7 @@ class IosTunnelSettings {
       // Kill switch (NE includeAllNetworks), default on. AppDelegate
       // suppresses it for a start that also carries excludedRoutes,
       // which the system would otherwise ignore under the lock.
-      'includeAllNetworks': prefs.getBool(killSwitchKey) ?? true,
+      'includeAllNetworks': prefs.getBool(killSwitchKey) ?? false,
     };
   }
 }
