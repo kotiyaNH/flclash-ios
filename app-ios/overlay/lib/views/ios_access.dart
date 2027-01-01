@@ -34,6 +34,8 @@ class _IosAccessViewState extends State<IosAccessView> {
   String _coreMode = 'rule';
   bool _tunnelRunning = false;
   bool _modeKnown = false;
+  bool _checking = false;
+  String? _checkResult;
   Set<String> _setCache = const {};
   late final AppBarSearchState _searchState = AppBarSearchState(
     onSearch: (value) {
@@ -99,6 +101,74 @@ class _IosAccessViewState extends State<IosAccessView> {
         'direct' => '直连',
         _ => '规则',
       };
+
+  static const _countryNames = {
+    'CN': '中国', 'HK': '香港', 'TW': '台湾', 'JP': '日本',
+    'SG': '新加坡', 'US': '美国', 'KR': '韩国', 'GB': '英国',
+    'DE': '德国', 'FR': '法国', 'NL': '荷兰', 'AU': '澳大利亚',
+    'CA': '加拿大', 'IN': '印度', 'TH': '泰国', 'VN': '越南',
+    'MY': '马来西亚', 'PH': '菲律宾', 'ID': '印度尼西亚',
+    'RU': '俄罗斯', 'TR': '土耳其', 'AE': '阿联酋',
+  };
+
+  /// One-tap check: verdict first, evidence after. Direct mode, a
+  /// stopped tunnel, or a China exit are always "not protected"; a
+  /// failed probe is reported as unconfirmed, never as a pass.
+  Future<void> _quickCheck() async {
+    if (_checking) return;
+    final backend = iosCoreBackend;
+    if (backend == null) return;
+    setState(() { _checking = true; _checkResult = '检测中…'; });
+    try {
+      final r = await backend.quickCheck()
+          .timeout(const Duration(seconds: 10));
+      if (!mounted) return;
+      final modeLabel = switch (r.mode) {
+        'global' => '全局',
+        'direct' => '直连',
+        _ => '规则',
+      };
+      final cc = r.countryCode;
+      final exitLabel = r.exitIp == null
+          ? '出口未测出'
+          : '出口${cc == null ? '' : _countryNames[cc] ?? cc}';
+      final dnsLabel = r.dnsFakeIp == true
+          ? 'DNS 核心应答（fake-ip）'
+          : _dnsMode == 'off'
+              ? 'DNS 未接管，可能泄漏'
+              : r.dnsError != null
+                  ? 'DNS 未测出'
+                  : 'DNS 模式 $_dnsMode';
+      final String verdict;
+      if (!r.running) {
+        verdict = '未保护：隧道未开启，运营商可见访问网站';
+      } else if (r.mode == 'direct') {
+        verdict = '未保护：直连模式，运营商可见访问网站';
+      } else if (cc == 'CN') {
+        verdict = '未保护：出口为中国，流量未走节点';
+      } else if (r.exitIp == null) {
+        verdict = '无法确认：出口探测失败，未测出不算通过';
+      } else if (_dnsMode == 'off') {
+        verdict = '部分保护：$modeLabel模式，$exitLabel，但 DNS 未接管';
+      } else {
+        verdict = '已保护：$modeLabel模式，$exitLabel，$dnsLabel';
+      }
+      setState(() {
+        _coreMode = r.mode;
+        _tunnelRunning = r.running;
+        _modeKnown = true;
+        _checkResult = '$verdict\n'
+            '排除域名 ${_domainSet.length} 条'
+            '${r.mode == 'rule' ? '（规则模式生效）' : '（当前模式不生效）'}'
+            '，全流量锁定${_killSwitch ? '开' : '关'}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _checkResult = '无法确认：检测超时或失败（$e）');
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
 
   Future<void> _persist() async {
     final prefs = await SharedPreferences.getInstance();
@@ -454,13 +524,19 @@ class _IosAccessViewState extends State<IosAccessView> {
               case 7:
                 return ListItem(
               title: const Text('生效状态'),
+              trailing: TonalButton(
+                size: TonalButtonSize.compact,
+                label: _checking ? '检测中…' : '快速检测',
+                onPressed: () { if (!_checking) unawaited(_quickCheck()); },
+              ),
               subtitle: Text(
                 '${_modeKnown ? (_tunnelRunning ? '模式：$_modeLabel（核心回读）' : '模式：$_modeLabel（未连接，下次开启生效）') : '模式：读取中'}\n'
                 '排除域名：${_domainSet.length} 条（${_enabled ? '已启用' : '已关闭，不注入'}）\n'
                 'DNS 模式：$_dnsMode\n'
                 '全流量锁定：${_killSwitch ? '开' : '关'}\n'
-                '排除、DNS、锁定在下次开启隧道时注入',
-                maxLines: 5,
+                '排除、DNS、锁定在下次开启隧道时注入'
+                '${_checkResult == null ? '' : '\n$_checkResult'}',
+                maxLines: 8,
               ),
                 );
               default:

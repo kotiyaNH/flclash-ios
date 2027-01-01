@@ -63,6 +63,88 @@ class IosCoreBackend extends CoreBackend {
     await core.engineStatus();
     return (mode: core._mode, running: core._running);
   }
+
+  /// One-tap protection check: mode read-back, exit IP/country via the
+  /// same outbound probe the dashboard uses, and a DNS lookup whose
+  /// answer landing in the fake-ip range (198.18.0.0/15) proves the
+  /// core answered DNS locally instead of the physical resolver.
+  /// Read-only: changes no setting and switches no mode. Each probe
+  /// is time-boxed so the whole check answers within ~10 seconds;
+  /// a failed probe reports its error instead of passing silently.
+  Future<({
+    String mode,
+    bool running,
+    String? exitIp,
+    String? countryCode,
+    String? exitError,
+    bool? dnsFakeIp,
+    String? dnsError,
+  })> quickCheck() async {
+    final core = api as _IosCoreApi;
+    await core.engineStatus();
+    final mode = core._mode;
+    final running = core._running;
+
+    Future<({String? ip, String? cc, String? error})> probeExit() async {
+      try {
+        final result = await core
+            .outboundIp('', const [], timeout: 4000)
+            .timeout(const Duration(seconds: 9));
+        if (result.error != null && result.error!.isNotEmpty) {
+          return (ip: null, cc: null, error: result.error);
+        }
+        final decoded = jsonDecode(result.body);
+        if (decoded is Map) {
+          final ip = decoded['ip'];
+          final cc = decoded['country_code'] ?? decoded['country'];
+          if (ip is String && ip.isNotEmpty) {
+            return (
+              ip: ip,
+              cc: cc is String && cc.isNotEmpty ? cc.toUpperCase() : null,
+              error: null,
+            );
+          }
+        }
+        return (ip: null, cc: null, error: '出口探测返回无法解析');
+      } catch (e) {
+        return (ip: null, cc: null, error: '$e');
+      }
+    }
+
+    Future<({bool? fakeIp, String? error})> probeDns() async {
+      try {
+        final addresses = await InternetAddress.lookup('example.com')
+            .timeout(const Duration(seconds: 4));
+        if (addresses.isEmpty) {
+          return (fakeIp: null, error: 'DNS 解析无结果');
+        }
+        final fake = addresses.any((a) {
+          final parts = a.address.split('.');
+          if (parts.length != 4) return false;
+          final first = int.tryParse(parts[0]) ?? -1;
+          final second = int.tryParse(parts[1]) ?? -1;
+          return first == 198 && (second == 18 || second == 19);
+        });
+        return (fakeIp: fake, error: null);
+      } catch (e) {
+        return (fakeIp: null, error: '$e');
+      }
+    }
+
+    final exitFuture = probeExit();
+    final dnsFuture = probeDns();
+    final exit = await exitFuture;
+    final dns = await dnsFuture;
+    return (
+      mode: mode,
+      running: running,
+      exitIp: exit.ip,
+      countryCode: exit.cc,
+      exitError: exit.error,
+      dnsFakeIp: dns.fakeIp,
+      dnsError: dns.error,
+    );
+  }
 }
 
 IosCoreBackend? get iosCoreBackend =>

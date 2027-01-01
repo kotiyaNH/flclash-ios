@@ -1,5 +1,11 @@
 # HANDOFF
 
+## 2027-01-01 一键快速检测（排除页生效状态行）
+- **需求**：kotiya 要 App 内一键快速检测，几秒内给明确结论，不跑 dnsleaktest 长测试（其 Extended test 已于 22:13 真机通过：出口香港、DNS 全香港 Amazon/腾讯云+1 新加坡腾讯云、无国内运营商 DNS）。
+- **实现**：排除页「生效状态」行加「快速检测」按钮（TonalButton 复用）；后端 `IosCoreBackend.quickCheck()` 并行探测——模式核心回读、出口 IP/国家（复用仪表盘 outboundIp 探测，4s 超时）、DNS 解析 example.com 看是否落 fake-ip 段 198.18.0.0/15（核心本地应答证据）。全程 10s 超时兜底，只读不改设置不切模式。
+- **判定**：隧道未开/直连模式/出口为中国→「未保护」明说运营商可见；出口探测失败→「无法确认，未测出不算通过」；DNS off→「部分保护」；其余→「已保护：X模式，出口Y，DNS…」，并附排除条数（注明当前模式是否生效）与锁定状态。结论不夸大：fake-ip 判定只证明核心应答 DNS，不等同完整泄漏测试。
+- 验证：selfcheck 25/0/3 基线同；无本地 Dart SDK，CI 首编+真机复测为准。
+
 ## 2027-01-01 #49 真机复测修复（排除页空白+模式反馈+生效状态）
 - **排除页空白根因**：`94ad410` 的 `ListView.builder` 用 `itemExtentBuilder: (i,_) => i>=1 && i<=visible.length ? 64 : null`，Flutter 文档明确返回 null 表示索引超出末尾，index 0 返回 null 让 SliverVariedExtentList 认为列表已结束，整表不渲染（标题/底部「已选 63」在、列表全黑）。修：去掉 itemExtentBuilder，保留 builder 懒加载+域名集缓存+无 Opacity+短副标题。同类用法扫仓：仅 `app/lib/views/proxies/group_tabs.dart` 一处且 null 只在越界时返回，用法正确、非 iOS overlay 构建路径。
 - **模式反馈**：`apply_overlay.py` 补丁上游 `outbound_mode.dart`——切换成功弹上游横幅「已切换到X模式」、点当前模式弹「当前已是X模式」、卡片标题带当前模式名；核心拒绝仍走原错误横幅。另补尾部 edit 的 failures 检查（此前 current_outbound 补丁锚点失败不拦构建）。
