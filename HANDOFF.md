@@ -1,5 +1,13 @@
 # HANDOFF
 
+## 2027-01-01 直连模式出口不回中国+PRE+底部+流量统计（#51 之后补批）
+- **直连实锤**：仪表盘「出站·直连」选中、运行中，出口仍香港同 IP；直连下 dnsleaktest 与规则模式相同。根因三选一结论：**B+C**——mode patch 本身真进核心（扩展 config.patch+general 回读确认，`handleMode`），但①已有连接不随模式切换断开（浏览器连接继续走节点），②仪表盘出口探测缓存不失效（后端 watchRoute 恒 epoch0/version0，模式切换不递增路由版本，routed probe 判缓存新鲜不重探）。DNS 仍香港是预期：隧道 DNS+faked-ip 下解析永远经核心 nameserver 出境，与出站模式无关；直连只让网站流量直连。
+- **修**：模式切换确认后扩展 `closeAllConnections` 断旧连接；后端 watchRoute 改版本流，模式切换递增版本强制出口重探；快速检测出口改主 App 新连接直连探测（走隧道、服从当前模式、不吃缓存）；直连结论明说「网站流量直连、运营商可见（DNS 仍经核心解析，不走运营商）」，不凭 DNS 干净判已保护。
+- **PRE 红斜条**：上游 APP_ENV 未传 dart-define 时默认 'pre'，AppEnvManager 画 prerelease 角标。overlay 改 bootstrap 默认 'stable' 去掉；isPre 无其他功能影响。
+- **底部**：不单独适配小横条、不按版本特判。dock 底部 margin 改为只跟系统实际安全区（MediaQuery.padding.bottom，没有就是 0），不再叠加预留空白；内容底部 padding 本就含 dock inset，最后一张卡可滚出胶囊遮挡。
+- **流量统计全 0**：后端 takeUsage/分流采样本已实现，但上游 collect 定时依赖 core-status 链路在 iOS 不可靠触发，队列不累积。修：后端运行中每分钟自采样入队（每分钟增量打自己的时间戳，日/周/月可分），上游 collect（开统计页）入库。app/domain 维度 iOS 无来源仍为空，代理/直连/总量有数。
+- 验证：py_compile 过、selfcheck 基线同；CI 首编+真机复测为准。#51 只含快速检测本体，本批在其后一包。
+
 ## 2027-01-01 一键快速检测（排除页生效状态行）
 - **需求**：kotiya 要 App 内一键快速检测，几秒内给明确结论，不跑 dnsleaktest 长测试（其 Extended test 已于 22:13 真机通过：出口香港、DNS 全香港 Amazon/腾讯云+1 新加坡腾讯云、无国内运营商 DNS）。
 - **实现**：排除页「生效状态」行加「快速检测」按钮（TonalButton 复用）；后端 `IosCoreBackend.quickCheck()` 并行探测——模式核心回读、出口 IP/国家（复用仪表盘 outboundIp 探测，4s 超时）、DNS 解析 example.com 看是否落 fake-ip 段 198.18.0.0/15（核心本地应答证据）。全程 10s 超时兜底，只读不改设置不切模式。

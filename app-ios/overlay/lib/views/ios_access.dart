@@ -143,7 +143,7 @@ class _IosAccessViewState extends State<IosAccessView> {
       if (!r.running) {
         verdict = '未保护：隧道未开启，运营商可见访问网站';
       } else if (r.mode == 'direct') {
-        verdict = '未保护：直连模式，运营商可见访问网站';
+        verdict = '未保护：直连模式，网站流量直连、运营商可见（DNS 仍经核心解析，不走运营商）';
       } else if (cc == 'CN') {
         verdict = '未保护：出口为中国，流量未走节点';
       } else if (r.exitIp == null) {

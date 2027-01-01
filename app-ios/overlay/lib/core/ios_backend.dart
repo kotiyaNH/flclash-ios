@@ -87,8 +87,12 @@ class IosCoreBackend extends CoreBackend {
 
     Future<({String? ip, String? cc, String? error})> probeExit() async {
       try {
+        // Direct app-process probe on a fresh connection: it rides
+        // the tunnel and obeys the current mode, unlike the
+        // dashboard's routed probe whose cached answer survives a
+        // mode switch (direct mode kept showing the node exit).
         final result = await core
-            .outboundIp('', const [], timeout: 4000)
+            ._directOutboundIp(const [], 4000)
             .timeout(const Duration(seconds: 9));
         if (result.error != null && result.error!.isNotEmpty) {
           return (ip: null, cc: null, error: result.error);
@@ -188,7 +192,21 @@ class IosTunnelSettings {
 }
 
 class _IosCoreApi implements CoreApi {
-  _IosCoreApi();
+  _IosCoreApi() {
+    // Self-snapshot usage every minute while running: upstream's
+    // collect timer depends on core-status plumbing that does not
+    // reliably fire on iOS, which left the statistics page at 0
+    // while the dashboard totals moved. Queued batches are ingested
+    // by the next upstream collect (page open at the latest), with
+    // each delta stamped at its own minute for day/week/month sums.
+    Timer.periodic(const Duration(minutes: 1), (_) {
+      if (!_running) return;
+      unawaited(_usageSerialized(() async {
+        await _loadUsage();
+        if (!_usageStopped) await _snapshotUsage();
+      }));
+    });
+  }
 
   String _yaml = '';
   String _name = 'FlClash';
@@ -996,6 +1014,14 @@ class _IosCoreApi implements CoreApi {
         }
         // confirmed=false only means read-back failed; core.patch
         // already succeeded, throwing would revert the UI switch.
+        // Existing connections keep their old route (a browser
+        // connection opened in rule mode stayed on the node exit
+        // after switching to direct), so close them and force
+        // routed probes to re-measure under the new mode.
+        try {
+          await _cmd('closeAllConnections');
+        } catch (_) {}
+        _bumpRoute();
       } else {
         _mode = patch.mode!;
       }
@@ -3297,8 +3323,24 @@ class _IosCoreApi implements CoreApi {
       const Stream.empty();
 
   @override
+  int _routeVersion = 0;
+  final StreamController<RouteStampDto> _routeChanges =
+      StreamController<RouteStampDto>.broadcast();
+
+  /// Mode/running flips bump the route version so routed probes
+  /// (dashboard exit IP) drop cached answers and re-probe instead
+  /// of showing the previous mode's exit.
+  void _bumpRoute() {
+    _routeVersion++;
+    if (!_routeChanges.isClosed) {
+      _routeChanges.add(RouteStampDto(epoch: 0, version: _routeVersion));
+    }
+  }
+
+  @override
   Stream<RouteStampDto> watchRoute() async* {
-    yield const RouteStampDto(epoch: 0, version: 0);
+    yield RouteStampDto(epoch: 0, version: _routeVersion);
+    yield* _routeChanges.stream;
   }
 
   @override

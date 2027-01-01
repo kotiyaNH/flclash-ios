@@ -1232,6 +1232,28 @@ edit("lib/views/dashboard/widgets/current_outbound.dart",
      "  }\n\n"
      "  @override\n  void dispose() {\n    _probe.unwatch(routedOutbound);")
 
+
+# PRE corner banner: upstream defaults APP_ENV to 'pre' when the
+# build passes no --dart-define, so every self-signed iOS build
+# carried the red prerelease ribbon. This build is the user's
+# stable self-use package; default to stable (banner off). isPre
+# has no other effect besides the banner and canCrashCore (dev).
+edit("lib/bootstrap.dart",
+     "      'APP_ENV',\n"
+     "      defaultValue: 'pre',",
+     "      'APP_ENV',\n"
+     "      defaultValue: 'stable',")
+
+# Bottom dock margin follows the actual system safe area only:
+# no home-indicator reserve is added on top. Content bottom
+# padding already includes the dock inset, so the last card
+# scrolls clear of the capsule without a blank band below it.
+edit("plugins/prism_ui/lib/navigation_dock.dart",
+     "  static double _bottomMarginOf(BuildContext context) =>\n"
+     "      math.max(_edgeMargin, MediaQuery.paddingOf(context).bottom);",
+     "  static double _bottomMarginOf(BuildContext context) =>\n"
+     "      MediaQuery.paddingOf(context).bottom;")
+
 if failures:
     print("\nFAILED anchors:")
     for f in failures:
