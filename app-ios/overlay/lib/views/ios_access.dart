@@ -225,12 +225,12 @@ class _IosAccessViewState extends State<IosAccessView> {
         ? const Color(0xFF1A1A1A)
         : const Color(0xFFFFFFFF);
     return Container(
-      width: 48,
-      height: 48,
+      width: 44,
+      height: 44,
       alignment: Alignment.center,
       decoration: BoxDecoration(
         color: color,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
       ),
       child: Text(
         name.substring(0, 1),
@@ -247,8 +247,9 @@ class _IosAccessViewState extends State<IosAccessView> {
   Widget build(BuildContext context) {
     final colorScheme = context.colorScheme;
     final visible = _visibleApps;
+    final domainSet = _domainSet;
     final allVisibleSelected = visible.isNotEmpty &&
-        visible.every((app) => app.$2.every(_domainSet.contains));
+        visible.every((app) => app.$2.every(domainSet.contains));
     final selectAllAction = _enabled
         ? IconButtonData(
             glyph: allVisibleSelected
@@ -303,6 +304,7 @@ class _IosAccessViewState extends State<IosAccessView> {
           ),
         ),
         body: ListView(
+          cacheExtent: 360,
           padding: EdgeInsets.only(
             top: context.contentTopPadding,
             bottom: context.bottomInset,
@@ -323,24 +325,23 @@ class _IosAccessViewState extends State<IosAccessView> {
                 child: Text('没有匹配的应用'),
               ),
             for (final (name, domains, color) in visible)
-              SizedBox(
-                height: 72,
+              RepaintBoundary(
+                child: SizedBox(
+                height: 68,
                 child: IgnorePointer(
                   ignoring: !_enabled,
-                  child: Opacity(
-                    opacity: _enabled ? 1 : 0.45,
                     child: ListItem.checkbox(
                       leading: _avatar(name, color),
                       title: Text(name,
                           style: const TextStyle(overflow: TextOverflow.ellipsis),
                           maxLines: 1),
-                      subtitle: Text(domains.join('、'),
+                      subtitle: Text(domains.length > 1 ? '${domains.first} 等 ${domains.length} 个域名' : domains.first,
                           style: const TextStyle(overflow: TextOverflow.ellipsis),
                           maxLines: 1),
-                      value: domains.every(_domainSet.contains),
+                      value: domains.every(domainSet.contains),
                       onChanged: (v) => _toggleApp(domains, v),
                     ),
-                  ),
+                ),
                 ),
               ),
             ListItem.toggle(
