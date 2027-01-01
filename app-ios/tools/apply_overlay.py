@@ -1195,6 +1195,11 @@ edit("lib/views/dashboard/widgets/current_outbound.dart",
      "    super.didUpdateWidget(oldWidget);\n"
      "    if (oldWidget.running != widget.running) {\n"
      "      _probe.refresh(const [routedOutbound]);\n"
+     "      for (final d in const [2, 5, 10, 20]) {\n"
+     "        Future<void>.delayed(Duration(seconds: d), () {\n"
+     "          if (mounted) _probe.refresh(const [routedOutbound]);\n"
+     "        });\n"
+     "      }\n"
      "    }\n"
      "  }\n\n"
      "  @override\n  void dispose() {\n    _probe.unwatch(routedOutbound);")

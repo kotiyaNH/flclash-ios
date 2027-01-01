@@ -532,7 +532,7 @@ import UIKit
             // Disconnected outside our own start attempt usually
             // means another VPN took over (iOS allows one) or the
             // system stopped us: warning, not a scary error banner.
-            let lvl = (self.startInProgress && !self.stopInProgress) ? "error" : "warning"
+            let lvl = "warning"
             self.appendDiagLog("VPN 状态变化：\(name)（\(err)）", level: lvl)
           } else {
             self.appendDiagLog("VPN 状态变化：\(name)", level: "warning")
