@@ -41,6 +41,7 @@ import UIKit
   private var diagSeq: Int = 0
   private let diagLimit = 200
   private var statusObserver: NSObjectProtocol?
+  private var startInProgress = false
   private var lastObservedStatus: NEVPNStatus?
 
   // Home-screen quick actions (long-press icon). Labels arrive from Dart
@@ -520,7 +521,11 @@ import UIKit
       if status == .disconnected || status == .invalid {
         Task {
           if let err = await self.lastDisconnectError(conn), !err.isEmpty {
-            self.appendDiagLog("VPN 状态变化：\(name)（\(err)）", level: "error")
+            // Disconnected outside our own start attempt usually
+            // means another VPN took over (iOS allows one) or the
+            // system stopped us: warning, not a scary error banner.
+            let lvl = self.startInProgress ? "error" : "warning"
+            self.appendDiagLog("VPN 状态变化：\(name)（\(err)）", level: lvl)
           } else {
             self.appendDiagLog("VPN 状态变化：\(name)", level: "warning")
           }
@@ -570,6 +575,8 @@ import UIKit
   }
 
   private func startTunnelSerial(_ args: [String: Any]) async -> [String: Any] {
+    startInProgress = true
+    defer { startInProgress = false }
     let first = await startTunnelAttempt(args, killSwitchOverride: nil)
     if first.result["ok"] as? Bool == true { return first.result }
     // includeAllNetworks (kill switch, default on) is the newest

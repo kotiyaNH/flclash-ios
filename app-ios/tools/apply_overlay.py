@@ -1186,3 +1186,15 @@ if failures:
 print("overlay applied")
 
 
+
+# Dashboard exit IP must re-probe when VPN running state flips,
+# otherwise turning VPN off keeps showing the node exit (Taiwan).
+edit("lib/views/dashboard/widgets/current_outbound.dart",
+     "  @override\n  void dispose() {\n    _probe.unwatch(routedOutbound);",
+     "  @override\n  void didUpdateWidget(covariant ExitStatusContent oldWidget) {\n"
+     "    super.didUpdateWidget(oldWidget);\n"
+     "    if (oldWidget.running != widget.running) {\n"
+     "      _probe.refresh(const [routedOutbound]);\n"
+     "    }\n"
+     "  }\n\n"
+     "  @override\n  void dispose() {\n    _probe.unwatch(routedOutbound);")

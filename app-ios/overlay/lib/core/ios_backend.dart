@@ -128,6 +128,8 @@ class _IosCoreApi implements CoreApi {
   // always surface in the Logs page even when the tunnel is down.
   final List<LogEntry> _diagLogs = [];
   int _diagLogReadCursor = 0;
+  int _nativeLogSeq = 0;
+  int _shownFailureAt = 0;
   static const _diagLogLimit = 200;
   final Map<String, int> _lastDiagAt = {};
 
@@ -3036,8 +3038,8 @@ class _IosCoreApi implements CoreApi {
     // not be swallowed, and the same text at another level is a
     // different line.
     var previous = <String, int>{};
-    var shownFailureAt = 0;
-    var appSeq = 0;
+    var shownFailureAt = _shownFailureAt;
+    var appSeq = _nativeLogSeq;
     final minSeverity = _logSeverity(level.name) ?? 0;
     while (true) {
       final map = await _cmdOrNull('logs', {'level': level.name});
@@ -3104,6 +3106,8 @@ class _IosCoreApi implements CoreApi {
           );
         }
       }
+      _nativeLogSeq = appSeq;
+      _shownFailureAt = shownFailureAt;
       final current = <String, int>{};
       // Structured startup entries are the fallback when the core
       // ring is empty (extension up but core log stream not yet
