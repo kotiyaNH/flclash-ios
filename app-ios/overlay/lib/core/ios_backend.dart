@@ -55,6 +55,14 @@ class IosCoreBackend extends CoreBackend {
     await (api as _IosCoreApi).shutdown();
     return _done();
   }
+
+  /// Mode as last confirmed by the extension status read-back while
+  /// running; while stopped it is the mode the next start applies.
+  Future<({String mode, bool running})> modeSnapshot() async {
+    final core = api as _IosCoreApi;
+    await core.engineStatus();
+    return (mode: core._mode, running: core._running);
+  }
 }
 
 IosCoreBackend? get iosCoreBackend =>
@@ -320,6 +328,12 @@ class _IosCoreApi implements CoreApi {
         ? false
         : status?['running'] == true;
     _running = running;
+    final statusMode = status?['mode'];
+    if (running &&
+        statusMode is String &&
+        const {'rule', 'global', 'direct'}.contains(statusMode)) {
+      _mode = statusMode;
+    }
     _configLevel = status?['configLevel'] is num
         ? _int(status?['configLevel'])
         : null;

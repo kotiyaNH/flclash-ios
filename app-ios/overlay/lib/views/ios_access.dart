@@ -31,6 +31,9 @@ class _IosAccessViewState extends State<IosAccessView> {
   bool _touched = false;
   bool _loaded = false;
   String _query = '';
+  String _coreMode = 'rule';
+  bool _tunnelRunning = false;
+  bool _modeKnown = false;
   Set<String> _setCache = const {};
   late final AppBarSearchState _searchState = AppBarSearchState(
     onSearch: (value) {
@@ -74,7 +77,28 @@ class _IosAccessViewState extends State<IosAccessView> {
       _loaded = true;
     });
     if (migrated) unawaited(_persist());
+    unawaited(_loadMode());
   }
+
+  Future<void> _loadMode() async {
+    final backend = iosCoreBackend;
+    if (backend == null) return;
+    try {
+      final snapshot = await backend.modeSnapshot();
+      if (!mounted) return;
+      setState(() {
+        _coreMode = snapshot.mode;
+        _tunnelRunning = snapshot.running;
+        _modeKnown = true;
+      });
+    } catch (_) {}
+  }
+
+  String get _modeLabel => switch (_coreMode) {
+        'global' => '全局',
+        'direct' => '直连',
+        _ => '规则',
+      };
 
   Future<void> _persist() async {
     final prefs = await SharedPreferences.getInstance();
@@ -314,8 +338,11 @@ class _IosAccessViewState extends State<IosAccessView> {
             top: context.contentTopPadding,
             bottom: context.bottomInset,
           ),
-          itemExtentBuilder: (i, _) => i >= 1 && i <= visible.length ? 64 : null,
-          itemCount: (visible.isEmpty ? 1 : visible.length) + 7,
+          // No itemExtentBuilder: returning null for an index means
+          // "past the end" to SliverVariedExtentList, which blanked
+          // the whole page in build 49. Builder laziness plus the
+          // cached domain set carry the performance fix.
+          itemCount: (visible.isEmpty ? 1 : visible.length) + 8,
           itemBuilder: (context, index) {
             if (index == 0) {
               return
@@ -422,6 +449,18 @@ class _IosAccessViewState extends State<IosAccessView> {
               title: Text('iOS 构建号'),
               subtitle: Text(
                 '#${String.fromEnvironment('IOS_BUILD', defaultValue: 'dev')}',
+              ),
+                );
+              case 7:
+                return ListItem(
+              title: const Text('生效状态'),
+              subtitle: Text(
+                '${_modeKnown ? (_tunnelRunning ? '模式：$_modeLabel（核心回读）' : '模式：$_modeLabel（未连接，下次开启生效）') : '模式：读取中'}\n'
+                '排除域名：${_domainSet.length} 条（${_enabled ? '已启用' : '已关闭，不注入'}）\n'
+                'DNS 模式：$_dnsMode\n'
+                '全流量锁定：${_killSwitch ? '开' : '关'}\n'
+                '排除、DNS、锁定在下次开启隧道时注入',
+                maxLines: 5,
               ),
                 );
               default:

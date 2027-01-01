@@ -1178,6 +1178,34 @@ edit("lib/providers/http.dart",
      "  static Future<void> trustCoreRoots() async {\n"
      "    if (Platform.isIOS) return;\n")
 
+# Mode switch feedback: the selected segment alone was too weak to
+# tell which mode is active or whether a tap landed. Reuse the
+# upstream banner (dialogs.showBanner) and put the current mode in
+# the card title. Core rejection still surfaces its own error banner
+# from the patch path.
+edit("lib/views/dashboard/widgets/outbound_mode.dart",
+     "void changeOutboundMode(WidgetRef ref, Mode mode) {\n"
+     "  if (ref.read(patchClashConfigProvider).mode == mode) return;\n"
+     "  ref.read(setupActionProvider.notifier).changeMode(mode);\n"
+     "}",
+     "void changeOutboundMode(WidgetRef ref, Mode mode) {\n"
+     "  if (ref.read(patchClashConfigProvider).mode == mode) {\n"
+     "    dialogs.showBanner('当前已是${mode.label}模式');\n"
+     "    return;\n"
+     "  }\n"
+     "  ref.read(setupActionProvider.notifier).changeMode(mode);\n"
+     "  dialogs.showBanner('已切换到${mode.label}模式');\n"
+     "}")
+edit("lib/views/dashboard/widgets/outbound_mode.dart",
+     "          DashboardCardHeader(\n"
+     "            glyph: AppGlyphs.split,\n"
+     "            title: context.appLocalizations.outbound,\n"
+     "          ),",
+     "          DashboardCardHeader(\n"
+     "            glyph: AppGlyphs.split,\n"
+     "            title: '${context.appLocalizations.outbound} · ${mode.label}',\n"
+     "          ),")
+
 if failures:
     print("\nFAILED anchors:")
     for f in failures:
@@ -1203,3 +1231,10 @@ edit("lib/views/dashboard/widgets/current_outbound.dart",
      "    }\n"
      "  }\n\n"
      "  @override\n  void dispose() {\n    _probe.unwatch(routedOutbound);")
+
+if failures:
+    print("\nFAILED anchors:")
+    for f in failures:
+        print(" -", f)
+    sys.exit(1)
+print("overlay applied (trailing edits checked)")

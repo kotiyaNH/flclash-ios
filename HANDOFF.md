@@ -1,5 +1,12 @@
 # HANDOFF
 
+## 2027-01-01 #49 真机复测修复（排除页空白+模式反馈+生效状态）
+- **排除页空白根因**：`94ad410` 的 `ListView.builder` 用 `itemExtentBuilder: (i,_) => i>=1 && i<=visible.length ? 64 : null`，Flutter 文档明确返回 null 表示索引超出末尾，index 0 返回 null 让 SliverVariedExtentList 认为列表已结束，整表不渲染（标题/底部「已选 63」在、列表全黑）。修：去掉 itemExtentBuilder，保留 builder 懒加载+域名集缓存+无 Opacity+短副标题。同类用法扫仓：仅 `app/lib/views/proxies/group_tabs.dart` 一处且 null 只在越界时返回，用法正确、非 iOS overlay 构建路径。
+- **模式反馈**：`apply_overlay.py` 补丁上游 `outbound_mode.dart`——切换成功弹上游横幅「已切换到X模式」、点当前模式弹「当前已是X模式」、卡片标题带当前模式名；核心拒绝仍走原错误横幅。另补尾部 edit 的 failures 检查（此前 current_outbound 补丁锚点失败不拦构建）。
+- **生效状态自证**：排除页底部加「生效状态」行——模式（隧道开时为扩展 status 核心回读，关时明示下次开启生效）、排除域名条数与启用状态、DNS 模式、全流量锁定开关，并注明排除/DNS/锁定下次开启隧道注入。后端 `engineStatus()` 捕获 status 的 mode 字段，新增 `modeSnapshot()`。
+- **安全口径**：直连模式不走代理；kill switch 默认关，断开瞬间有泄漏窗口；节点方可见连接元数据。模式横幅是切换动作反馈，是否真生效以生效状态行核心回读+分流实测为准。
+- 验证：py_compile 过、补丁锚点对钉版上游原文各命中 1 次、selfcheck 25/0/3 与基线同。无本地 Dart/Flutter SDK，CI 首编+真机复测为准。
+
 ## 2026-12-31 #34 补丁增量（叠在 `d100bd5` 之上：常开日志流/原生诊断环/延迟下发网络设置/去 ASN 拷贝）
 - **日志页常开（补 `d100bd5` 漏项）**：上游 `lib/models/config.dart` 默认 `openLogs: false`，`CoreManager._syncLogFeed()` 不订阅 `watchLogs()`，即便 `d100bd5` 存了 `_lastStartFailureLines` 也无人拉取。已补 `apply_overlay.py` 补丁 `lib/manager/core_manager.dart`：iOS 上常驻订阅 `watchLogs()`（不受默认 `openLogs: false` 拦住）。
 - **原生诊断环 + plist 清洗**：`AppDelegate.swift` 增 `diagLock`/`diagnosticLogs` 环形缓冲（200 条）+ `NEVPNStatusDidChange` 监听（断开/invalid 时异步拉 `fetchLastDisconnectError`），新增 `diagnosticLogs` 通道方法（离线可读），并递归剥离 `providerConfiguration` 内 `NSNull` 防 `saveToPreferences` 失败；`ios_backend.dart` 增 `_diagLogs`（记 `_requireEffectiveConfig`/单节点 `delay` 错误）并在 `watchLogs()` 合并本地 `_diagLogs` 与原生 `diagnosticLogs`。保留 `d100bd5` 的 `killSwitch` 断开自动关锁重试、110s/120s 超时、失败尾部回传与 `tunnel_off`/`config_not_effective` 横幅提示。
