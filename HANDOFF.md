@@ -1,5 +1,11 @@
 # HANDOFF
 
+## 2027-01-02 #57 本地 MRS 阻断配置切换（真机翻车）
+- **证据**：#57 真机报错「本地规则集「private_domain」是 MRS 格式，无法在 iOS 内联，未切换配置」，隧道开不起来、流量 0。
+- **根因**：HTTP MRS 预下载后在 _compose 改写为 type:file，紧接着 _inlineFileProviders 把它当本地 MRS 拒绝并抛错阻断整份配置（自相矛盾路径）；真本地 MRS 也无下发路径。
+- **修**：已下发（providerFiles 命中）的 MRS 跳过内联；真本地 MRS 读 App 沙盒字节经 providerFiles 下发扩展（同 HTTP MRS，>2MB 降级）；单个 rule/proxy provider 处理失败一律降级跳过并记 warning（删 provider、删悬空 RULE-SET 引用、组空补 DIRECT、内联坏行跳行计数），绝不阻断配置切换/隧道启动。
+- 验证：静态核对；CI+真机为准（打开无报错、隧道能开、闲鱼/小红书速度）。
+
 ## 2027-01-02 核心 TLS 根证书全坏：DNS 改 UDP+MRS 文件下发+日志开关（#55 之后，日志实锤）
 - **证据**：真机日志 412 行，404 行 `invalid peer certificate: UnknownIssuer`。排除规则已命中 DIRECT（DomainSuffix/xhscdn.com 350 条），但 DIRECT 拨号 DNS 全失败——direct-nameserver 是 DoH、核心根证书验不过；4 个 MRS provider（geolocation-!cn/cn_ip/cn_domain/private_domain）App 预下载因「不支持 MRS」保留核心拉取，核心拉取同因失败，每次打开报错。外部开启切回至少三错即 provider 错误横幅。
 - **修 DNS**：applyDNSMode 默认上游全改 UDP（direct/proxy-server 223.5.5.5+119.29.29.29，nameserver 1.1.1.1+8.8.8.8 经代理），订阅自带 https/tls 上游一律改写 UDP 等价（alidns→223.5.5.5、doh.pub→119.29.29.29、其余→1.1.1.1/8.8.8.8），覆盖 nameserver/direct/fallback/policy。

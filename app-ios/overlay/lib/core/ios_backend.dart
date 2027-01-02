@@ -979,7 +979,14 @@ class _IosCoreApi implements CoreApi {
         }
       }
     }
-    await _inlineFileProviders(config, recipe, overrides: effective);
+    final providerFiles = Map<String, String>.of(prefetched.files);
+    await _inlineFileProviders(
+      config,
+      recipe,
+      overrides: effective,
+      providerFiles: providerFiles,
+      onWarning: (text) => _logDiag('warning', text),
+    );
     _resolveOutboundRefs(config);
     _validateComposed(config);
     final mode = config['mode'];
@@ -991,7 +998,7 @@ class _IosCoreApi implements CoreApi {
           : null,
       config: config,
       providers: providers,
-      providerFiles: prefetched.files,
+      providerFiles: providerFiles,
     );
   }
 
@@ -4028,6 +4035,39 @@ Future<String> _readProviderFile(
   );
 }
 
+/// Bytes variant of [_readProviderFile] for binary (MRS) sets,
+/// with .mrs filename candidates added.
+Future<List<int>> _readProviderBytes(
+  String name,
+  Map<dynamic, dynamic> provider,
+  Recipe recipe,
+  String kind,
+) async {
+  final providersDir = recipe.providers;
+  final sourceDir = recipe.source.contains('/')
+      ? recipe.source.substring(0, recipe.source.lastIndexOf('/'))
+      : '.';
+  final path = provider['path'] is String ? provider['path'] as String : null;
+  final candidates = <String>[
+    if (path != null && path.startsWith('/')) path,
+    if (path != null && providersDir != null) '$providersDir/$path',
+    if (path != null && providersDir != null)
+      '$providersDir/$kind/${path.split('/').last}',
+    if (path != null) '$sourceDir/$path',
+    if (providersDir != null) '$providersDir/$kind/$name.mrs',
+    if (providersDir != null) '$providersDir/$name.mrs',
+    if (providersDir != null) '$providersDir/$kind/$name.yaml',
+  ];
+  for (final candidate in candidates) {
+    final file = File(candidate);
+    if (await file.exists()) return file.readAsBytes();
+  }
+  throw CoreMethodException(
+    code: 'rejected',
+    message: '本地 provider「$name」的文件未找到，隧道无法读取',
+  );
+}
+
 Future<List<JsonMap>> _readProviderProxies(
   String name,
   Map<dynamic, dynamic> provider,
@@ -4192,12 +4232,24 @@ String _expandRulePayload(
   }
 }
 
+/// Inlines file providers (the tunnel sandbox cannot read the app
+/// container). A single provider that cannot be inlined or shipped
+/// must never block switching the whole config (#57: an MRS set
+/// rewritten to type:file by the HTTP prefetch was rejected here as
+/// a "local MRS" and the tunnel would not start at all): it is
+/// dropped with a warning and the rest of the config applies.
 Future<void> _inlineFileProviders(
   Map<String, Object?> config,
   Recipe recipe, {
   Map<String, String> overrides = const {},
+  Map<String, String>? providerFiles,
+  void Function(String text)? onWarning,
 }) async {
+  final files = providerFiles ?? <String, String>{};
+  void warn(String text) => onWarning?.call(text);
   final inlinedNames = <String, List<String>>{};
+  final droppedProxyProviders = <String>{};
+  final droppedRuleProviders = <String>{};
   var hasRemoteProxyProvider = false;
   final proxyProviders = config['proxy-providers'];
   if (proxyProviders is Map<String, Object?>) {
@@ -4209,25 +4261,30 @@ Future<void> _inlineFileProviders(
         hasRemoteProxyProvider = true;
         continue;
       }
-      final proxies = override != null
-          ? _providerProxiesFromText(name, provider, override)
-          : await _readProviderProxies(name, provider, recipe);
-      inlinedNames[name] = [for (final proxy in proxies) '${proxy['name']}'];
-      final existing = config['proxies'];
-      final list = existing is List ? existing : <Object?>[];
-      final taken = <String>{
-        for (final item in list)
-          if (item is Map && item['name'] != null) '${item['name']}',
-      };
-      for (final proxy in proxies) {
-        if (taken.add('${proxy['name']}')) list.add(proxy);
+      try {
+        final proxies = override != null
+            ? _providerProxiesFromText(name, provider, override)
+            : await _readProviderProxies(name, provider, recipe);
+        inlinedNames[name] = [for (final proxy in proxies) '${proxy['name']}'];
+        final existing = config['proxies'];
+        final list = existing is List ? existing : <Object?>[];
+        final taken = <String>{
+          for (final item in list)
+            if (item is Map && item['name'] != null) '${item['name']}',
+        };
+        for (final proxy in proxies) {
+          if (taken.add('${proxy['name']}')) list.add(proxy);
+        }
+        config['proxies'] = list;
+      } catch (error) {
+        warn('代理 provider「$name」处理失败，已跳过该 provider，其余配置继续生效：$error');
+        droppedProxyProviders.add(name);
       }
-      config['proxies'] = list;
       proxyProviders.remove(name);
     }
     if (proxyProviders.isEmpty) config.remove('proxy-providers');
   }
-  if (inlinedNames.isNotEmpty) {
+  if (inlinedNames.isNotEmpty || droppedProxyProviders.isNotEmpty) {
     final groups = config['proxy-groups'];
     if (groups is List) {
       for (final group in groups) {
@@ -4243,7 +4300,7 @@ Future<void> _inlineFileProviders(
             final names = inlinedNames['$item'];
             if (names != null) {
               members.addAll(names);
-            } else {
+            } else if (!droppedProxyProviders.contains('$item')) {
               remainingUse.add(item);
             }
           }
@@ -4254,6 +4311,9 @@ Future<void> _inlineFileProviders(
             group.remove('include-all-providers');
           }
         }
+        // A group left with no members (its only provider was
+        // dropped) would make the core refuse the whole config.
+        if (members.isEmpty && remainingUse.isEmpty) members.add('DIRECT');
         group['proxies'] = members.toSet().toList();
         if (remainingUse.isEmpty) {
           group.remove('use');
@@ -4269,67 +4329,119 @@ Future<void> _inlineFileProviders(
     for (final name in ruleProviders.keys.toList()) {
       final provider = ruleProviders[name];
       if (provider is! Map) continue;
+      // Already shipped as a file by the HTTP prefetch (rewritten
+      // to type:file above): the extension writes it before
+      // config.apply, nothing to inline. Rejecting it here was
+      // the #57 "local MRS cannot inline" tunnel blocker.
+      if (files.containsKey(name)) continue;
       final override = overrides[name];
       if (override == null && !_isFileProvider(provider)) continue;
-      final format = '${provider['format'] ?? 'yaml'}';
-      if (format == 'mrs') {
-        throw CoreMethodException(
-          code: 'unsupported',
-          message: '本地规则集「$name」是 MRS 格式，无法在 iOS 内联，未切换配置',
+      try {
+        final format = '${provider['format'] ?? 'yaml'}';
+        if (format == 'mrs') {
+          // Local MRS: read the bytes from the app sandbox and
+          // ship them to the extension exactly like prefetched
+          // HTTP MRS sets.
+          final bytes = await _readProviderBytes(
+            name,
+            provider,
+            recipe,
+            'rules',
+          );
+          if (!_isMrsBytes(bytes)) {
+            throw CoreMethodException(
+              code: 'rejected',
+              message: '本地规则集「$name」不是有效的 MRS 文件',
+            );
+          }
+          if (bytes.length > 2 * 1024 * 1024) {
+            throw CoreMethodException(
+              code: 'rejected',
+              message: '本地规则集「$name」过大（超过 2MB），无法下发',
+            );
+          }
+          files[name] = base64Encode(bytes);
+          final safe = name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+          provider['type'] = 'file';
+          provider['path'] = './rules/$safe.mrs';
+          provider.remove('url');
+          provider.remove('interval');
+          continue;
+        }
+        final text =
+            override ??
+            await _readProviderFile(name, provider, recipe, 'rules');
+        final yamlPayload = _rulePayloadLines(text);
+        if (format == 'yaml' && yamlPayload == null) {
+          throw CoreMethodException(
+            code: 'rejected',
+            message: '本地规则集「$name」没有 payload 列表',
+          );
+        }
+        final payload = yamlPayload ??
+            [
+              for (final line in text.split('\n'))
+                if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
+                  line.trim(),
+            ];
+        if (payload.isEmpty) {
+          throw CoreMethodException(
+            code: 'rejected',
+            message: '本地规则集「$name」没有 payload',
+          );
+        }
+        fileProviders[name] = (
+          behavior: provider['behavior'] is String
+              ? provider['behavior'] as String
+              : _detectRuleBehavior(payload),
+          payload: payload,
         );
+        ruleProviders.remove(name);
+      } catch (error) {
+        warn('规则集「$name」处理失败，已跳过该规则集，其余配置继续生效：$error');
+        droppedRuleProviders.add(name);
+        ruleProviders.remove(name);
       }
-      final text =
-          override ??
-          await _readProviderFile(name, provider, recipe, 'rules');
-      final yamlPayload = _rulePayloadLines(text);
-      if (format == 'yaml' && yamlPayload == null) {
-        throw CoreMethodException(
-          code: 'rejected',
-          message: '本地规则集「$name」没有 payload 列表，未切换配置',
-        );
-      }
-      final payload = yamlPayload ??
-          [
-            for (final line in text.split('\n'))
-              if (line.trim().isNotEmpty && !line.trim().startsWith('#'))
-                line.trim(),
-          ];
-      if (payload.isEmpty) {
-        throw CoreMethodException(
-          code: 'rejected',
-          message: '本地规则集「$name」没有 payload，未切换配置',
-        );
-      }
-      fileProviders[name] = (
-        behavior: provider['behavior'] is String
-            ? provider['behavior'] as String
-            : _detectRuleBehavior(payload),
-        payload: payload,
-      );
-      ruleProviders.remove(name);
     }
     if (ruleProviders.isEmpty) config.remove('rule-providers');
-    if (fileProviders.isNotEmpty) {
+    if (fileProviders.isNotEmpty || droppedRuleProviders.isNotEmpty) {
       List<Object?> expandRules(List<dynamic> rules) {
         final expanded = <Object?>[];
         for (final rule in rules) {
           final parts = rule is String ? rule.split(',') : const <String>[];
-          final provider = parts.length >= 3 && parts[0].trim() == 'RULE-SET'
-              ? fileProviders[parts[1].trim()]
-              : null;
+          final isRuleSet =
+              parts.length >= 3 && parts[0].trim() == 'RULE-SET';
+          final provider =
+              isRuleSet ? fileProviders[parts[1].trim()] : null;
+          if (isRuleSet && droppedRuleProviders.contains(parts[1].trim())) {
+            // Provider was dropped above; a dangling RULE-SET
+            // reference would make the core refuse the config.
+            continue;
+          }
           if (provider == null) {
             expanded.add(rule);
           } else {
-            expanded.addAll([
-              for (final line in provider.payload)
-                _expandRulePayload(
-                  parts[1].trim(),
-                  provider.behavior,
-                  line,
-                  parts[2].trim(),
-                  [for (final param in parts.skip(3)) param.trim()],
-                ),
-            ]);
+            var skipped = 0;
+            for (final line in provider.payload) {
+              try {
+                expanded.add(
+                  _expandRulePayload(
+                    parts[1].trim(),
+                    provider.behavior,
+                    line,
+                    parts[2].trim(),
+                    [for (final param in parts.skip(3)) param.trim()],
+                  ),
+                );
+              } catch (_) {
+                skipped++;
+              }
+            }
+            if (skipped > 0) {
+              warn(
+                '规则集「${parts[1].trim()}」有 $skipped 条规则无法在 iOS 内联，已跳过这些条目，其余继续生效',
+              );
+            }
           }
         }
         return expanded;
