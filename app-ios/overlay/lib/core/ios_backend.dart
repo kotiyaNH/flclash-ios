@@ -58,6 +58,17 @@ class IosCoreBackend extends CoreBackend {
 
   /// Mode as last confirmed by the extension status read-back while
   /// running; while stopped it is the mode the next start applies.
+  /// Restart the tunnel so start-time settings (exclusion, DNS,
+  /// MTU, kill switch) re-read from preferences take effect now
+  /// instead of at the next manual start. No-op when stopped.
+  Future<void> reapplyTunnelSettings() async {
+    final core = api as _IosCoreApi;
+    await core.engineStatus();
+    if (!core._running) return;
+    await core.stopEngine();
+    await core.startEngine();
+  }
+
   Future<({String mode, bool running})> modeSnapshot() async {
     final core = api as _IosCoreApi;
     await core.engineStatus();
@@ -183,7 +194,7 @@ class IosTunnelSettings {
           ? lines(excludedDomainsKey)
           : const <String>[],
       'mtu': prefs.getInt(mtuKey) ?? 1400,
-      // Kill switch (NE includeAllNetworks), default on. AppDelegate
+      // Kill switch (NE includeAllNetworks), default off (iOS 27 AppDelegate
       // suppresses it for a start that also carries excludedRoutes,
       // which the system would otherwise ignore under the lock.
       'includeAllNetworks': prefs.getBool(killSwitchKey) ?? false,

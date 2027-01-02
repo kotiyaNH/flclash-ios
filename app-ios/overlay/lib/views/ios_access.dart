@@ -38,6 +38,7 @@ class _IosAccessViewState extends State<IosAccessView> {
   String? _checkResult;
   String? _verdict;
   Timer? _statusTimer;
+  Timer? _reapplyTimer;
   Set<String> _setCache = const {};
   late final AppBarSearchState _searchState = AppBarSearchState(
     onSearch: (value) {
@@ -62,6 +63,7 @@ class _IosAccessViewState extends State<IosAccessView> {
   @override
   void dispose() {
     _statusTimer?.cancel();
+    _reapplyTimer?.cancel();
     super.dispose();
   }
 
@@ -85,6 +87,16 @@ class _IosAccessViewState extends State<IosAccessView> {
     if (!touched && stored.length == preset.length &&
         stored.containsAll(preset)) {
       domains = '';
+      migrated = true;
+    }
+    // Xianyu preset gained its image/API CDN domains; a selection
+    // stored by an older build has only goofish/xianyu, which left
+    // images on the proxy. Top it up once so the checkbox and the
+    // injected set agree.
+    if (stored.contains('goofish.com') &&
+        !stored.contains('alicdn.com')) {
+      domains = {...stored, 'alicdn.com', 'taobao.com', 'tbcdn.cn'}
+          .join('\n');
       migrated = true;
     }
     setState(() {
@@ -202,6 +214,17 @@ class _IosAccessViewState extends State<IosAccessView> {
     await prefs.setBool(IosTunnelSettings.killSwitchKey, _killSwitch);
     await prefs.setBool(IosTunnelSettings.accessEnabledKey, _enabled);
     await prefs.setBool(IosTunnelSettings.accessTouchedKey, _touched);
+    // Settings are only read at tunnel start, so toggling exclusion
+    // while running used to leave the old injection in the live
+    // tunnel (closing exclusion changed nothing until a manual
+    // restart). Debounce, then restart the tunnel with the new
+    // settings so changes take effect immediately.
+    if (_tunnelRunning) {
+      _reapplyTimer?.cancel();
+      _reapplyTimer = Timer(const Duration(milliseconds: 800), () {
+        unawaited(iosCoreBackend?.reapplyTunnelSettings() ?? Future.value());
+      });
+    }
   }
 
   bool _validRoute(String v) {
@@ -260,7 +283,7 @@ class _IosAccessViewState extends State<IosAccessView> {
     ('12306', ['12306.cn'], 0xFF2E7CD6),
     ('携程', ['ctrip.com','tripcdn.com'], 0xFF2577E3),
     ('飞猪', ['fliggy.com','alicdn.com'], 0xFFFFC900),
-    ('闲鱼', ['goofish.com','xianyu.com'], 0xFFFFE60F),
+    ('闲鱼', ['goofish.com','xianyu.com','alicdn.com','taobao.com','tbcdn.cn'], 0xFFFFE60F),
     ('得物', ['dewu.com','poizon.com'], 0xFF00C2B8),
     ('唯品会', ['vip.com','vipstatic.com'], 0xFFE4007F),
     ('苏宁易购', ['suning.com','suning.cn'], 0xFFFF6600),
@@ -400,8 +423,8 @@ class _IosAccessViewState extends State<IosAccessView> {
               Expanded(
                 child: Text(
                   _enabled
-                      ? '勾选强制直连。iOS 无 MDM 不能真按应用排除，按域名 DIRECT 实现，个别流量可能仍走代理。下次开启隧道生效。'
-                      : '排除已关闭：勾选保留，但下次开启隧道不注入排除域名。',
+                      ? '勾选强制直连。iOS 无 MDM 不能真按应用排除，按域名 DIRECT 实现，个别流量可能仍走代理。改动自动重启隧道生效。'
+                      : '排除已关闭：勾选保留，隧道已按无排除配置重启。',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: AppTextStyle.footnote.of(context)

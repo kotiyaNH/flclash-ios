@@ -1,5 +1,12 @@
 # HANDOFF
 
+## 2027-01-02 排除应用慢（#54 之后）
+- **根因**：排除域名被并入 fake-ip-filter 拿真实 IP，嗅探默认关，核心只见 IP、注入的 DOMAIN-SUFFIX,DIRECT 匹配不到域名，流量落回订阅规则走代理，排除应用比直连还慢。修：filter 只留 lan/local，排除域名保留 fake-ip 映射，DIRECT 拨号时经 direct-nameserver 解析真实地址。
+- **清单**：闲鱼只有 goofish/xianyu，图片 alicdn 未覆盖；补 alicdn/taobao/tbcdn，旧勾选自动补齐迁移。
+- **关排除不回退**：设置只在隧道启动时读，运行中改开关旧注入残留。修：排除页改动防抖 800ms 后自动重启隧道重下发，文案同步。
+- 全面排查其余项：三模式/provider 预下载/统计/开关一致/底部R角/快速检测为 #50-#54 已修待真机复测；kill-switch 默认关注释误写 default on 已改；selfcheck 23/2/3，2 不过为 prototype 旧 Bundle ID（不在 app 构建路径，既有）。
+- 验证：静态核对；CI+真机为准。
+
 ## 2027-01-02 #53 三问题：provider 证书报错+大R角+勾选排除全网断（#53 之后）
 - **provider 报错**：全新容器无缓存，HTTP rule-provider 由扩展核心在 config.apply 期（隧道未起、直连）首拉，核心内置根证书拒 peer（invalid peer certificate），geolocation-!cn 空集→规则落空到 MATCH,DIRECT，出口中国 IP。修：App 侧（系统根证书）预下载 HTTP provider 并内联（缓存优先、并行、25s 超时、>4MB 保留核心拉取、下载失败保留 HTTP 不阻塞），核心不再首拉。
 - **大R角**：dock 侧边距 21、底边距封顶 8 与屏幕大圆角不同心。底边距改与侧边同为 21（不超过系统安全区、下限 12），仪表盘卡片圆角 34→38 近同心。原版 UI 不动。

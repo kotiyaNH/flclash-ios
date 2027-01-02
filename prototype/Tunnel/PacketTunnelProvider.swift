@@ -488,7 +488,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // enable/enhanced-mode 定版、respect-rules 让远程 nameserver 解析
         // 跟规则走代理、direct-nameserver 分流国内、proxy-server/default
         // 补缺失/空列表、移除 system/dhcp/回环等隧道内不可用上游、
-        // fake-ip-filter 并入 lan/local/排除域名（whitelist/rule 模式
+        // fake-ip-filter 只并入 lan/local（排除域名保留 fake-ip 映射，whitelist/rule 模式
         // 除外）；nameserver/nameserver-policy 等订阅已有配置保留不覆盖。
         // 注入字段若被核心拒绝，aggressive 降级用改写前的 fallbackYAML
         // 重试，不整份落空配置。
@@ -5025,9 +5025,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // whole config, which dropped every app into the
         // MATCH,REJECT fallback (no networking at all) as soon as
         // any exclusion was checked.
+        // Excluded domains must NOT enter fake-ip-filter: filtered
+        // names resolve to real IPs, and with sniffing off the core
+        // then sees only an IP, so the injected DOMAIN-SUFFIX,DIRECT
+        // rule cannot match and traffic falls back to subscription
+        // rules (proxy) — excluded apps ran slower than direct.
+        // Keeping fake-ip preserves the IP->domain mapping; the
+        // DIRECT dial resolves the real address via
+        // direct-nameserver at connect time.
         let desiredFilter: [String] = mode == "fake-ip"
             ? ["*.lan", "*.local"]
-                + excludedDomains.flatMap { [$0, "*.\($0)"] }
             : []
         let managedKeys = Set(scalars.map { $0.key } + fillLists.map { $0.key }
             + ["fake-ip-range", "fake-ip-filter"])
