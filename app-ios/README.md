@@ -54,3 +54,5 @@ Packet Tunnel 扩展（prototype/Tunnel，Concord 核心钉 7305c410）。
 - 验包解 IPA 本体查：双 Bundle ID、appex、geo 三件、全部 Mach-O
   执行位、无 `_CodeSignature` 残留、`_concord_start` 符号、
   Info.plist 关键键；逐项记账、任一失败整步失败。
+
+<!-- retrigger build 2027-01-02: #56 runner assignment failure, code unchanged -->
