@@ -294,7 +294,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/app-ios/tools/apply_overlay.py" --ios-plist-icon 2>&1 | tee /tmp/appios/plist-icon.log
           /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' ios/Runner/Info.plist
           ls -l ios/Runner/Assets.xcassets/AppIcon.appiconset/
-          perl -i -pe 's/PRODUCT_BUNDLE_IDENTIFIER = (?![^;]*RunnerTests)[^;]+;/PRODUCT_BUNDLE_IDENTIFIER = com.lalve.livecontainer;/g' ios/Runner.xcodeproj/project.pbxproj
+          perl -i -pe 's/PRODUCT_BUNDLE_IDENTIFIER = (?![^;]*RunnerTests)[^;]+;/PRODUCT_BUNDLE_IDENTIFIER = app.ursamajor7300.green9845;/g' ios/Runner.xcodeproj/project.pbxproj
           sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*/IPHONEOS_DEPLOYMENT_TARGET = 17.0/g' ios/Runner.xcodeproj/project.pbxproj
           grep PRODUCT_BUNDLE_IDENTIFIER ios/Runner.xcodeproj/project.pbxproj
           flutter pub get 2>&1 | tee /tmp/appios/pubget.log | tail -20
@@ -418,11 +418,11 @@ jobs:
             APP_ID=$(plist "$APP/Info.plist" CFBundleIdentifier)
             EXT_ID=$(plist "$APPEX/Info.plist" CFBundleIdentifier)
             EXT_POINT=$(plist "$APPEX/Info.plist" NSExtension:NSExtensionPointIdentifier)
-            echo "主 App Bundle ID：${APP_ID}（期望 com.lalve.livecontainer）"
-            echo "扩展 Bundle ID：${EXT_ID}（期望 com.lalve.livecontainer.tunnel）"
+            echo "主 App Bundle ID：${APP_ID}（期望 app.ursamajor7300.green9845）"
+            echo "扩展 Bundle ID：${EXT_ID}（期望 app.ursamajor7300.green9845.tunnel）"
             echo "NSExtensionPointIdentifier：$EXT_POINT"
-            [ "$APP_ID" = "com.lalve.livecontainer" ] || fail "主 App Bundle ID 不符"
-            [ "$EXT_ID" = "com.lalve.livecontainer.tunnel" ] || fail "扩展 Bundle ID 不符"
+            [ "$APP_ID" = "app.ursamajor7300.green9845" ] || fail "主 App Bundle ID 不符"
+            [ "$EXT_ID" = "app.ursamajor7300.green9845.tunnel" ] || fail "扩展 Bundle ID 不符"
             [ "$EXT_POINT" = "com.apple.networkextension.packet-tunnel" ] || fail "NSExtensionPointIdentifier 不符"
             [ -d "$APPEX" ] && echo "✅ appex 在包内" || fail "无 PlugIns/FlClashTunnel.appex"
             [ -d "$APP/Frameworks/App.framework" ] && echo "✅ Flutter App.framework 在包内" || fail "无 App.framework"
