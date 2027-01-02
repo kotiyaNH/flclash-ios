@@ -8,7 +8,7 @@ import os
 /// FlClash iOS Packet Tunnel 扩展。
 ///
 /// 架构约定（与主 App 对齐）：
-/// - 主 App com.lalve.livecontainer，扩展 com.lalve.livecontainer.tunnel。
+/// - 主 App app.ursamajor7300.green9845，扩展 app.ursamajor7300.green9845.tunnel。
 /// - 不依赖 App Group（签名后未生效）：配置经
 ///   NETunnelProviderProtocol.providerConfiguration 下发，键：
 ///   yaml(String)、name(String)、mode(String? rule|global|direct)、
@@ -172,7 +172,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private let logger = Logger(subsystem: "com.lalve.livecontainer.tunnel", category: "provider")
+    private let logger = Logger(subsystem: "app.ursamajor7300.green9845.tunnel", category: "provider")
     private let core = ConcordCore.shared
     private let stateLock = NSLock()
 
@@ -1195,7 +1195,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let tempCheck = Self.validateGeoFile(temp, isMMDB: seed.isMMDB)
                 guard tempCheck.ok else {
                     throw NSError(
-                        domain: "com.lalve.livecontainer.tunnel.geo", code: 1,
+                        domain: "app.ursamajor7300.green9845.tunnel.geo", code: 1,
                         userInfo: [NSLocalizedDescriptionKey:
                             "拷贝后校验不过（\(tempCheck.reason)）"])
                 }
@@ -1418,7 +1418,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         try? data.write(to: url, options: [.atomic])
     }
 
-    /// startTunnel 失败编码：domain com.lalve.livecontainer.tunnel.start、
+    /// startTunnel 失败编码：domain app.ursamajor7300.green9845.tunnel.start、
     /// code=stage.code、描述 [attempt:<id> stage:<raw>] 标题失败：原因。
     /// 同时把 lastError/lastErrorStage/startupLines 落盘面包屑（failed=true）。
     private func recordFailure(_ error: Error) -> NSError {
@@ -1433,7 +1433,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         core.appendLog("隧道启动失败：\(line)")
         persistBreadcrumb(failed: true)
         return NSError(
-            domain: "com.lalve.livecontainer.tunnel.start",
+            domain: "app.ursamajor7300.green9845.tunnel.start",
             code: stage.code,
             userInfo: [
                 NSLocalizedDescriptionKey:

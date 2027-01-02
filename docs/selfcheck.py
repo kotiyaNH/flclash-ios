@@ -40,13 +40,13 @@ COMMANDS = [
     "connections", "closeConnection", "closeAllConnections",
     "delay", "settings",
 ]
-EXPECTED_APP_ID = "com.lalve.livecontainer"
-EXPECTED_TUNNEL_ID = "com.lalve.livecontainer.tunnel"
+EXPECTED_APP_ID = "app.ursamajor7300.green9845"
+EXPECTED_TUNNEL_ID = "app.ursamajor7300.green9845.tunnel"
 ALLOWED_ID_PREFIXES = {
-    "com.lalve",
+    "app.ursamajor7300",
     EXPECTED_APP_ID,
     EXPECTED_TUNNEL_ID,
-    "group.com.lalve.livecontainer",
+    "group.app.ursamajor7300.green9845",
 }
 
 # 常用框架类型白名单（未定义引用粗查用；宁可多列，误报比漏报烦人，

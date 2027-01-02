@@ -10,7 +10,7 @@ import UIKit
   /// App Intents run without a scene; they reach the tunnel through here.
   static weak var shared: AppDelegate?
 
-  private let providerBundleIdentifier = "com.lalve.livecontainer.tunnel"
+  private let providerBundleIdentifier = "app.ursamajor7300.green9845.tunnel"
   private let managerLock = NSLock()
   private var manager: NETunnelProviderManager?
 

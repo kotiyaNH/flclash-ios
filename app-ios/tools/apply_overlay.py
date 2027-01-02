@@ -227,7 +227,7 @@ def ios_plist_and_icon():
     if not set(schemes) <= existing:
         url_types.append({
             "CFBundleTypeRole": "Editor",
-            "CFBundleURLName": "com.lalve.livecontainer",
+            "CFBundleURLName": "app.ursamajor7300.green9845",
             "CFBundleURLSchemes": schemes,
         })
         plist["CFBundleURLTypes"] = url_types
@@ -1244,15 +1244,18 @@ edit("lib/bootstrap.dart",
      "      'APP_ENV',\n"
      "      defaultValue: 'stable',")
 
-# Bottom dock margin follows the actual system safe area only:
-# no home-indicator reserve is added on top. Content bottom
-# padding already includes the dock inset, so the last card
-# scrolls clear of the capsule without a blank band below it.
+# Bottom dock margin: the user's iOS 27 has no home indicator,
+# but the system still reports a bottom safe-area inset, so
+# following it verbatim left a blank band under the capsule and
+# the capsule floating over the last card. Cap the margin at a
+# small breathing gap (no version check, no indicator reserve);
+# insetOf derives from the same margin, so every page's bottom
+# padding shrinks in step and the last card scrolls fully clear.
 edit("plugins/prism_ui/lib/navigation_dock.dart",
      "  static double _bottomMarginOf(BuildContext context) =>\n"
      "      math.max(_edgeMargin, MediaQuery.paddingOf(context).bottom);",
      "  static double _bottomMarginOf(BuildContext context) =>\n"
-     "      MediaQuery.paddingOf(context).bottom;")
+     "      math.min(8, MediaQuery.paddingOf(context).bottom);")
 
 if failures:
     print("\nFAILED anchors:")

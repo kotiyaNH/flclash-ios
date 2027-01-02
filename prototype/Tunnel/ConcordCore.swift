@@ -181,7 +181,7 @@ enum ConcordError: LocalizedError {
 final class ConcordCore: @unchecked Sendable {
     static let shared = ConcordCore()
 
-    private let logger = Logger(subsystem: "com.lalve.livecontainer.tunnel", category: "concord")
+    private let logger = Logger(subsystem: "app.ursamajor7300.green9845.tunnel", category: "concord")
     private let lock = NSLock()
 
     private var coreStarted = false

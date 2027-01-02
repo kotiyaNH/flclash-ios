@@ -1,5 +1,11 @@
 # HANDOFF
 
+## 2027-01-02 新证书 Bundle ID+底部+快速检测卡片（#52 之后）
+- **签名改回来**：kotiya 新证书描述文件权限全（networkextension 含 packet-tunnel-provider、vpn.api allow-vpn），应用 ID `app.ursamajor7300.green9845`、Team `QSX748BN92`、有效期至 2027-11-22、App Groups `group.fbadc4e0d152b141.1~.5`。主 App Bundle ID 改 `app.ursamajor7300.green9845`、扩展 `app.ursamajor7300.green9845.tunnel`：workflow（txt 与实际 yml 同步）perl 改 ID 与验包断言、tunnel-project.yml、AppDelegate providerBundleIdentifier、apply_overlay CFBundleURLName、扩展 logger/error domain、selfcheck 期望 ID、README 全同步。App Group 签名后不可访问教训不变，通信仍 providerConfiguration/sendProviderMessage，不因新证书有 App Group 改回去。只产未签名 IPA，kotiya 在 ESign 用新证书签，不索要 .p12/密码。不再覆盖 LiveContainer，可与旧包共存；新包数据独立，订阅/配置需重新导入（旧包数据不自动迁移）。
+- **底部**：iOS 27 无小横条但系统仍报底部安全区，#52 跟随安全区留空白带、胶囊浮压最后一张卡。dock 下边距封顶 8（不按版本特判、不预留小横条），insetOf 同源缩小，四页底部 padding 同步，最后一张卡可完整滚出。
+- **快速检测卡片**：排除页生效状态改卡片——结论词置顶、四项标签对齐成行、快速检测整行按钮，与原版深色协调，无状态圆点。状态不一致根因：排除页只在打开时读一次状态、仪表盘 2 秒轮询；改排除页同频 2 秒轮询 modeSnapshot。
+- 验证：静态核对锚点/ID 引用；CI 首编+真机复测为准。
+
 ## 2027-01-01 直连模式出口不回中国+PRE+底部+流量统计（#51 之后补批）
 - **直连实锤**：仪表盘「出站·直连」选中、运行中，出口仍香港同 IP；直连下 dnsleaktest 与规则模式相同。根因三选一结论：**B+C**——mode patch 本身真进核心（扩展 config.patch+general 回读确认，`handleMode`），但①已有连接不随模式切换断开（浏览器连接继续走节点），②仪表盘出口探测缓存不失效（后端 watchRoute 恒 epoch0/version0，模式切换不递增路由版本，routed probe 判缓存新鲜不重探）。DNS 仍香港是预期：隧道 DNS+faked-ip 下解析永远经核心 nameserver 出境，与出站模式无关；直连只让网站流量直连。
 - **修**：模式切换确认后扩展 `closeAllConnections` 断旧连接；后端 watchRoute 改版本流，模式切换递增版本强制出口重探；快速检测出口改主 App 新连接直连探测（走隧道、服从当前模式、不吃缓存）；直连结论明说「网站流量直连、运营商可见（DNS 仍经核心解析，不走运营商）」，不凭 DNS 干净判已保护。

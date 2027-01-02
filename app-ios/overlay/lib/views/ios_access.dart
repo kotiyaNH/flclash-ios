@@ -1,4 +1,4 @@
-import 'dart:async' show unawaited;
+import 'dart:async' show Timer, unawaited;
 import 'package:fl_clash/core/ios_backend.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:fl_clash/widgets/widgets.dart';
@@ -36,6 +36,8 @@ class _IosAccessViewState extends State<IosAccessView> {
   bool _modeKnown = false;
   bool _checking = false;
   String? _checkResult;
+  String? _verdict;
+  Timer? _statusTimer;
   Set<String> _setCache = const {};
   late final AppBarSearchState _searchState = AppBarSearchState(
     onSearch: (value) {
@@ -44,7 +46,24 @@ class _IosAccessViewState extends State<IosAccessView> {
   );
 
   @override
-  void initState() { super.initState(); unawaited(_load()); }
+  void initState() {
+    super.initState();
+    unawaited(_load());
+    // The dashboard polls engine status every 2s; this page used
+    // to read it once on open, so it could keep showing
+    // "not connected" while the dashboard showed running.
+    // Poll at the same cadence while the page is alive.
+    _statusTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_loadMode()),
+    );
+  }
+
+  @override
+  void dispose() {
+    _statusTimer?.cancel();
+    super.dispose();
+  }
 
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -157,6 +176,7 @@ class _IosAccessViewState extends State<IosAccessView> {
         _coreMode = r.mode;
         _tunnelRunning = r.running;
         _modeKnown = true;
+        _verdict = verdict.split('：').first;
         _checkResult = '$verdict\n'
             '排除域名 ${_domainSet.length} 条'
             '${r.mode == 'rule' ? '（规则模式生效）' : '（当前模式不生效）'}'
@@ -164,7 +184,10 @@ class _IosAccessViewState extends State<IosAccessView> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _checkResult = '无法确认：检测超时或失败（$e）');
+      setState(() {
+        _verdict = '无法确认';
+        _checkResult = '无法确认：检测超时或失败（$e）';
+      });
     } finally {
       if (mounted) setState(() => _checking = false);
     }
@@ -522,22 +545,116 @@ class _IosAccessViewState extends State<IosAccessView> {
               ),
                 );
               case 7:
-                return ListItem(
-              title: const Text('生效状态'),
-              trailing: TonalButton(
-                size: TonalButtonSize.compact,
-                label: _checking ? '检测中…' : '快速检测',
-                onPressed: () { if (!_checking) unawaited(_quickCheck()); },
-              ),
-              subtitle: Text(
-                '${_modeKnown ? (_tunnelRunning ? '模式：$_modeLabel（核心回读）' : '模式：$_modeLabel（未连接，下次开启生效）') : '模式：读取中'}\n'
-                '排除域名：${_domainSet.length} 条（${_enabled ? '已启用' : '已关闭，不注入'}）\n'
-                'DNS 模式：$_dnsMode\n'
-                '全流量锁定：${_killSwitch ? '开' : '关'}\n'
-                '排除、DNS、锁定在下次开启隧道时注入'
-                '${_checkResult == null ? '' : '\n$_checkResult'}',
-                maxLines: 8,
-              ),
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  child: Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: colorScheme.primary.opacity15,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                _verdict ??
+                                    (_modeKnown
+                                        ? (_tunnelRunning
+                                            ? '隧道运行中'
+                                            : '未保护')
+                                        : '读取状态中'),
+                                style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700,
+                                  color: colorScheme.onSurface,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              '生效状态',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        for (final (label, value) in [
+                          (
+                            '模式',
+                            _modeKnown
+                                ? '$_modeLabel'
+                                    '${_tunnelRunning ? '（核心回读）' : '（未连接，下次开启生效）'}'
+                                : '读取中',
+                          ),
+                          (
+                            '排除域名',
+                            '${_domainSet.length} 条'
+                                '（${_enabled ? '已启用' : '已关闭，不注入'}）',
+                          ),
+                          ('DNS 模式', _dnsMode),
+                          ('全流量锁定', _killSwitch ? '开' : '关'),
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 88,
+                                  child: Text(
+                                    label,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      color:
+                                          colorScheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    value,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: colorScheme.onSurface,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        Text(
+                          '排除、DNS、锁定在下次开启隧道时注入',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        if (_checkResult != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            _checkResult!,
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: colorScheme.onSurface,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        TonalButton(
+                          size: TonalButtonSize.bar,
+                          label: _checking ? '检测中…' : '快速检测',
+                          onPressed: () {
+                            if (!_checking) unawaited(_quickCheck());
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
                 );
               default:
                 return const SizedBox.shrink();

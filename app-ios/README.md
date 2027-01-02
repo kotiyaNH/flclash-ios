@@ -28,9 +28,9 @@ Packet Tunnel 扩展（prototype/Tunnel，Concord 核心钉 7305c410）。
 
 ## 规格
 
-- 主 App `com.lalve.livecontainer`、扩展 `com.lalve.livecontainer.tunnel`，
+- 主 App `app.ursamajor7300.green9845`、扩展 `app.ursamajor7300.green9845.tunnel`，
   最低 iOS 17，未签名 IPA，ESign 自签。
-- ⚠️ 同 Bundle ID 覆盖 LiveContainer，装前备份容器。
+- 新证书 App ID 与 LiveContainer 不同，不再覆盖容器，可与旧包共存；新包数据独立，订阅需重新导入。
 - providerConfiguration：configYAML/name/mode/selectedProxies/settings/
   attemptID + mtu/workerThreads/excludedRoutes/excludedDomains/dnsMode。
 - 已知缺口：Tailscale 不可用；每应用排除需 MDM（用路由/域名等价）；
