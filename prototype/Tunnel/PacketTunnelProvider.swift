@@ -554,6 +554,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         //    whole 源读 profile 文件。geo/规则集/provider 缓存也都落在这里。
         mark(.prepareHome)
         let home = try prepareHome()
+        // MRS rule-providers prefetched by the app (system TLS)
+        // arrive base64 in providerConfiguration; the core cannot
+        // pull them itself (broken TLS roots). Write them where
+        // the rewritten type:file providers point (home/rules/).
+        if let files = Self.jsonDictionary(configValue("providerFiles")) {
+            let rulesDir = home.appendingPathComponent(
+                "rules", isDirectory: true)
+            try? FileManager.default.createDirectory(
+                at: rulesDir, withIntermediateDirectories: true)
+            for (name, value) in files {
+                guard let encoded = value as? String,
+                      let data = Data(base64Encoded: encoded)
+                else { continue }
+                let safe = name.unicodeScalars.map {
+                    CharacterSet.alphanumerics.contains($0)
+                        || $0 == "." || $0 == "_" || $0 == "-"
+                        ? Character($0) : "_"
+                }
+                let dest = rulesDir.appendingPathComponent(
+                    String(safe) + ".mrs")
+                try? data.write(to: dest, options: .atomic)
+                appendStartupLine(
+                    "MRS 规则集「\(name)」已由 App 预下载下发"
+                    + "（\(data.count) 字节），核心不再拉取")
+            }
+        }
         let profileFile = home.appendingPathComponent("profile.yaml")
         try sanitized.yaml.write(to: profileFile, atomically: true, encoding: .utf8)
         core.appendLog("配置「\(name)」清洗后已写入 \(profileFile.path)"
@@ -4982,6 +5008,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// DNS 防泄漏改写（mode 为 fake-ip/redir-host 时调用，off 不进这里）。
     ///
+    /// https://host/dns-query and tls://host upstreams -> UDP IP.
+    /// Domestic DoH hosts map to their own UDP service; anything
+    /// else maps to 1.1.1.1 (remote nameserver traffic rides the
+    /// proxy under respect-rules, direct ones stay domestic).
+    private static func rewriteEncryptedDNSUpstreams(_ yaml: String) -> String {
+        let pattern = #"(?:https|tls)://([A-Za-z0-9._-]+)(?::[0-9]+)?(?:/[^\s'\"\],}]*)?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return yaml
+        }
+        let ns = yaml as NSString
+        var result = ""
+        var last = 0
+        for match in regex.matches(
+            in: yaml, range: NSRange(location: 0, length: ns.length)) {
+            let host = ns.substring(with: match.range(at: 1)).lowercased()
+            let udp: String
+            if host.contains("alidns") || host == "223.5.5.5" {
+                udp = "223.5.5.5"
+            } else if host.contains("doh.pub") || host.contains("dnspod")
+                || host.contains("119.29.29.29") {
+                udp = "119.29.29.29"
+            } else if host.contains("360") {
+                udp = "101.226.4.6"
+            } else if host == "8.8.8.8" || host.contains("dns.google") {
+                udp = "8.8.8.8"
+            } else {
+                udp = "1.1.1.1"
+            }
+            result += ns.substring(
+                with: NSRange(location: last,
+                              length: match.range.location - last))
+            result += udp
+            last = match.range.location + match.range.length
+        }
+        result += ns.substring(from: last)
+        return result
+    }
+
     /// 做什么：enable/enhanced-mode 定版；respect-rules=true 让远程
     /// nameserver 的解析流量跟路由规则走（境外上游经代理组出去，不从
     /// 物理网络直连境外 DNS 暴露真实 IP/跨区）；direct-nameserver 分流
@@ -5003,6 +5067,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         yaml: String, mode: String, ipv6Setting: Bool?,
         excludedDomains: [String]
     ) -> (yaml: String, note: String) {
+        // Subscription DoH/DoT upstreams hit the same broken core
+        // TLS roots; rewrite them to UDP equivalents before any
+        // section handling (covers nameserver/direct/fallback/
+        // nameserver-policy values alike).
+        let yaml = Self.rewriteEncryptedDNSUpstreams(yaml)
         var scalars: [(key: String, value: String)] = [
             ("enable", "true"),
             ("enhanced-mode", mode),
@@ -5012,12 +5081,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             scalars.append(("ipv6", ipv6Setting ? "true" : "false"))
         }
         let fillLists: [(key: String, items: [String])] = [
-            ("nameserver", ["https://1.1.1.1/dns-query",
-                            "https://8.8.8.8/dns-query"]),
-            ("direct-nameserver", ["https://dns.alidns.com/dns-query",
-                                   "https://doh.pub/dns-query"]),
-            ("proxy-server-nameserver", ["https://dns.alidns.com/dns-query",
-                                         "https://doh.pub/dns-query"]),
+            // UDP, not DoH/DoT: the core's bundled TLS roots reject
+            // every peer (UnknownIssuer, verified in device logs
+            // 2027-01-02: 404 lines), so any https/tls nameserver
+            // fails all DNS. Direct names go to domestic UDP DNS;
+            // remote nameserver UDP rides the proxy (respect-rules).
+            ("nameserver", ["1.1.1.1", "8.8.8.8"]),
+            ("direct-nameserver", ["223.5.5.5", "119.29.29.29"]),
+            ("proxy-server-nameserver", ["223.5.5.5", "119.29.29.29"]),
             ("default-nameserver", ["223.5.5.5", "119.29.29.29"]),
         ]
         // Excluded domains as apex + wildcard pair, not "+.domain":

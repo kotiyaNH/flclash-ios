@@ -90,6 +90,9 @@ class IosCoreBackend extends CoreBackend {
     String? exitError,
     bool? dnsFakeIp,
     String? dnsError,
+    int directConns,
+    int proxyConns,
+    String? connSample,
   })> quickCheck() async {
     final core = api as _IosCoreApi;
     await core.engineStatus();
@@ -146,10 +149,43 @@ class IosCoreBackend extends CoreBackend {
       }
     }
 
+    // Self-proof from live connections: how many current
+    // connections actually exit DIRECT (exclusion matched) vs
+    // via a node, with one sample line. No guessing.
+    Future<({int direct, int proxy, String? sample})> probeConns() async {
+      try {
+        final map = await core._cmdOrNull('connections');
+        final raw = map?['connections'];
+        var direct = 0, proxy = 0;
+        String? sample;
+        if (raw is List) {
+          for (final c in raw) {
+            if (c is! Map) continue;
+            final chains = c['chains'];
+            final chainText = chains is List
+                ? chains.map((e) => '$e').join('>')
+                : '';
+            final host = '${c['host'] ?? ''}';
+            if (chainText.contains('DIRECT')) {
+              direct++;
+              sample ??= '$host 直连（${c['rule'] ?? ''}）';
+            } else if (chainText.isNotEmpty) {
+              proxy++;
+            }
+          }
+        }
+        return (direct: direct, proxy: proxy, sample: sample);
+      } catch (_) {
+        return (direct: 0, proxy: 0, sample: null);
+      }
+    }
+
     final exitFuture = probeExit();
     final dnsFuture = probeDns();
+    final connsFuture = probeConns();
     final exit = await exitFuture;
     final dns = await dnsFuture;
+    final conns = await connsFuture;
     return (
       mode: mode,
       running: running,
@@ -158,6 +194,9 @@ class IosCoreBackend extends CoreBackend {
       exitError: exit.error,
       dnsFakeIp: dns.fakeIp,
       dnsError: dns.error,
+      directConns: conns.direct,
+      proxyConns: conns.proxy,
+      connSample: conns.sample,
     );
   }
 }
@@ -220,6 +259,13 @@ class _IosCoreApi implements CoreApi {
   }
 
   String _yaml = '';
+  // Log ring dedup counts survive resubscription so cleared logs
+  // do not replay from the extension ring buffer.
+  Map<String, int> _logSeenCounts = {};
+  // MRS rule-providers prefetched by the app, name -> base64 bytes,
+  // shipped to the extension at start (core TLS roots are broken,
+  // it cannot pull them itself).
+  Map<String, String> _providerFiles = const {};
   String _name = 'FlClash';
   Map<String, String> _selection = {};
   String _mode = 'rule';
@@ -623,6 +669,7 @@ class _IosCoreApi implements CoreApi {
             'mode': _mode,
             'selectedProxies': _selection,
             'settings': _settingsCache,
+            'providerFiles': _providerFiles,
             ...settings,
           })
           .timeout(const Duration(seconds: 120));
@@ -734,6 +781,7 @@ class _IosCoreApi implements CoreApi {
     final prevSettingsCache = _settingsCache;
     final prevConfigCache = _configCache;
     final prevProviderDefs = _providerDefs;
+    final prevProviderFiles = _providerFiles;
     final prevRecipeCache = _recipeCache;
     final prevOptionsCache = _optionsCache;
     final prevDigest = prevYaml.isEmpty ? null : _digestOf(prevYaml);
@@ -750,6 +798,7 @@ class _IosCoreApi implements CoreApi {
           if (composed.mode != null && !_modePatched) _mode = composed.mode!;
           _configCache = composed.config;
           _providerDefs = composed.providers;
+          _providerFiles = composed.providerFiles;
           _recipeCache = recipe;
           _deriveSettings(composed.config);
         case FallbackProfile():
@@ -763,6 +812,7 @@ class _IosCoreApi implements CoreApi {
             'rules': ['MATCH,DIRECT'],
           };
           _providerDefs = const [];
+          _providerFiles = const {};
           _recipeCache = null;
           _deriveSettings(_configCache!);
       }
@@ -797,6 +847,7 @@ class _IosCoreApi implements CoreApi {
       _settingsCache = prevSettingsCache;
       _configCache = prevConfigCache;
       _providerDefs = prevProviderDefs;
+      _providerFiles = prevProviderFiles;
       _recipeCache = prevRecipeCache;
       _optionsCache = prevOptionsCache;
       // The new config failed after the old tunnel was stopped:
@@ -860,6 +911,7 @@ class _IosCoreApi implements CoreApi {
       String? mode,
       Map<String, Object?> config,
       List<JsonMap> providers,
+      Map<String, String> providerFiles,
     })
   >
   _compose(
@@ -909,7 +961,24 @@ class _IosCoreApi implements CoreApi {
     // Snapshot providers before inlining removes the file ones: the
     // provider list must still name them after apply.
     final providers = _providerSnapshot(config, recipe);
-    final effective = await _prefetchHttpProviders(providers, overrides);
+    final prefetched = await _prefetchHttpProviders(providers, overrides);
+    final effective = prefetched.overrides;
+    // MRS sets cannot inline as text; point them at files the
+    // extension writes from providerFiles before config.apply.
+    final ruleProviders = config['rule-providers'];
+    if (ruleProviders is Map<String, Object?>) {
+      for (final entry in ruleProviders.entries) {
+        final provider = entry.value;
+        if (provider is Map<String, Object?> &&
+            prefetched.files.containsKey(entry.key)) {
+          final safe = entry.key.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+          provider['type'] = 'file';
+          provider['path'] = './rules/$safe.mrs';
+          provider.remove('url');
+          provider.remove('interval');
+        }
+      }
+    }
     await _inlineFileProviders(config, recipe, overrides: effective);
     _resolveOutboundRefs(config);
     _validateComposed(config);
@@ -922,6 +991,7 @@ class _IosCoreApi implements CoreApi {
           : null,
       config: config,
       providers: providers,
+      providerFiles: prefetched.files,
     );
   }
 
@@ -934,11 +1004,13 @@ class _IosCoreApi implements CoreApi {
   /// through to MATCH,DIRECT. Cache wins when present; a failed
   /// download keeps the HTTP provider for the core (no worse than
   /// before) and never blocks applying the config.
-  Future<Map<String, String>> _prefetchHttpProviders(
+  Future<({Map<String, String> overrides, Map<String, String> files})>
+  _prefetchHttpProviders(
     List<JsonMap> providers,
     Map<String, String> overrides,
   ) async {
     final effective = Map<String, String>.of(overrides);
+    final files = <String, String>{};
     final pending = [
       for (final def in providers)
         if ('${def['vehicleType']}' == 'HTTP' &&
@@ -946,19 +1018,56 @@ class _IosCoreApi implements CoreApi {
             '${def['url'] ?? ''}'.isNotEmpty)
           def,
     ];
-    if (pending.isEmpty) return effective;
+    if (pending.isEmpty) return (overrides: effective, files: files);
     await Future.wait([
-      for (final def in pending) _prefetchOneProvider(def, effective),
+      for (final def in pending)
+        _prefetchOneProvider(def, effective, files),
     ]);
-    return effective;
+    return (overrides: effective, files: files);
   }
 
   Future<void> _prefetchOneProvider(
     JsonMap def,
     Map<String, String> effective,
+    Map<String, String> files,
   ) async {
     final name = '${def['name']}';
     try {
+      // MRS is binary: download/cache the bytes and ship them to
+      // the extension as a file instead of inlining text. Without
+      // this the core pulls MRS itself and its broken TLS roots
+      // fail every open (device log 2027-01-02).
+      if ('${def['format'] ?? ''}' == 'mrs') {
+        List<int>? bytes;
+        final path = '${def['path'] ?? ''}';
+        if (path.isNotEmpty && await File(path).exists()) {
+          bytes = await File(path).readAsBytes();
+          if (!_isMrsBytes(bytes)) bytes = null;
+        }
+        if (bytes == null) {
+          bytes = await _downloadBytes('${def['url']}')
+              .timeout(const Duration(seconds: 25));
+          if (!_isMrsBytes(bytes)) {
+            throw const CoreMethodException(
+              code: 'rejected',
+              message: 'MRS 规则集内容不合法',
+            );
+          }
+          if (path.isNotEmpty) {
+            final file = File(path);
+            await file.parent.create(recursive: true);
+            await file.writeAsBytes(bytes, flush: true);
+          }
+          _providerUpdatedAt[name] =
+              DateTime.now().millisecondsSinceEpoch;
+        }
+        if (bytes.length > 2 * 1024 * 1024) {
+          _logDiag('warning', 'provider「$name」过大，保留核心拉取');
+          return;
+        }
+        files[name] = base64Encode(bytes);
+        return;
+      }
       String? text;
       final path = '${def['path'] ?? ''}';
       if (path.isNotEmpty) {
@@ -3270,7 +3379,7 @@ class _IosCoreApi implements CoreApi {
     // snapshot: identical repeated lines are real repeats and must
     // not be swallowed, and the same text at another level is a
     // different line.
-    var previous = <String, int>{};
+    var previous = _logSeenCounts;
     var shownFailureAt = _shownFailureAt;
     var appSeq = _nativeLogSeq;
     final minSeverity = _logSeverity(level.name) ?? 0;
@@ -3410,6 +3519,7 @@ class _IosCoreApi implements CoreApi {
           );
         }
         previous = current;
+        _logSeenCounts = current;
       }
       if (out.isNotEmpty) yield out;
       await Future<void>.delayed(const Duration(seconds: 2));

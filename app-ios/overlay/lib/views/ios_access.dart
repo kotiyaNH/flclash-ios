@@ -192,7 +192,9 @@ class _IosAccessViewState extends State<IosAccessView> {
         _checkResult = '$verdict\n'
             '排除域名 ${_domainSet.length} 条'
             '${r.mode == 'rule' ? '（规则模式生效）' : '（当前模式不生效）'}'
-            '，全流量锁定${_killSwitch ? '开' : '关'}';
+            '，全流量锁定${_killSwitch ? '开' : '关'}\n'
+            '当前连接：直连 ${r.directConns} 条，走节点 ${r.proxyConns} 条'
+            '${r.connSample == null ? '' : '，如 ${r.connSample}'}';
       });
     } catch (e) {
       if (!mounted) return;

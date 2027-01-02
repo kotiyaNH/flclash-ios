@@ -661,7 +661,7 @@ import UIKit
       ]
       for key in ["mode", "selectedProxies", "settings", "mtu",
                   "workerThreads", "excludedRoutes", "excludedDomains",
-                  "dnsMode"] {
+                  "dnsMode", "providerFiles"] {
         if let value = args[key], let clean = sanitizePlistValue(value) {
           config[key] = clean
         }

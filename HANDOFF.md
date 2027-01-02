@@ -1,5 +1,13 @@
 # HANDOFF
 
+## 2027-01-02 核心 TLS 根证书全坏：DNS 改 UDP+MRS 文件下发+日志开关（#55 之后，日志实锤）
+- **证据**：真机日志 412 行，404 行 `invalid peer certificate: UnknownIssuer`。排除规则已命中 DIRECT（DomainSuffix/xhscdn.com 350 条），但 DIRECT 拨号 DNS 全失败——direct-nameserver 是 DoH、核心根证书验不过；4 个 MRS provider（geolocation-!cn/cn_ip/cn_domain/private_domain）App 预下载因「不支持 MRS」保留核心拉取，核心拉取同因失败，每次打开报错。外部开启切回至少三错即 provider 错误横幅。
+- **修 DNS**：applyDNSMode 默认上游全改 UDP（direct/proxy-server 223.5.5.5+119.29.29.29，nameserver 1.1.1.1+8.8.8.8 经代理），订阅自带 https/tls 上游一律改写 UDP 等价（alidns→223.5.5.5、doh.pub→119.29.29.29、其余→1.1.1.1/8.8.8.8），覆盖 nameserver/direct/fallback/policy。
+- **修 MRS**：App 侧下载/缓存 MRS 字节，base64 经 providerConfiguration.providerFiles 下发，扩展写 home/rules/<name>.mrs，配置改 type:file path ./rules/<name>.mrs，核心不再拉取；>2MB 保留核心拉取并记日志。
+- **日志开关**：删 overlay 强制 iOS 常开日志订阅（关了仍记录、删了重播）；后端环形去重计数跨订阅保留，清后不重播。
+- **自证**：快速检测加当前连接直连/走节点条数与样本（host+命中规则），排除排没排一眼可见。
+- 验证：静态核对；CI+真机为准（闲鱼/小红书图片、打开无报错、日志开关）。
+
 ## 2027-01-02 排除应用慢（#54 之后）
 - **根因**：排除域名被并入 fake-ip-filter 拿真实 IP，嗅探默认关，核心只见 IP、注入的 DOMAIN-SUFFIX,DIRECT 匹配不到域名，流量落回订阅规则走代理，排除应用比直连还慢。修：filter 只留 lan/local，排除域名保留 fake-ip 映射，DIRECT 拨号时经 direct-nameserver 解析真实地址。
 - **清单**：闲鱼只有 goofish/xianyu，图片 alicdn 未覆盖；补 alicdn/taobao/tbcdn，旧勾选自动补齐迁移。
