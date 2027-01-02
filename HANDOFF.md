@@ -226,3 +226,5 @@
   扩展子 ID 无自己的描述文件，系统认不认以验证包真机实测为准。
 - 发现 Concord 上游已有 `bins/ios`（concord-ios staticlib，给 Packet Tunnel
   扩展用，带内存上限参数），核心不是白手起家；Tailscale 功能 iOS 不可用。
+
+- 2027-01-02 #56 build run cancelled before runner assignment (no jobs); retriggering build, code unchanged (1e379b5).
