@@ -839,8 +839,9 @@ class _IosCoreApi implements CoreApi {
   /// applied in order, file providers inlined (the tunnel sandbox cannot
   /// reach the app container), outbound references resolved. A bound
   /// script cannot run here, so it refuses instead of silently dropping
-  /// the transform the user configured. HTTP providers stay in the
-  /// config; the tunnel core fetches those itself.
+  /// the transform the user configured. HTTP providers are
+  /// prefetched by the app and inlined (see _prefetchHttpProviders);
+  /// only ones the app cannot fetch stay for the tunnel core.
   Future<
     ({
       String yaml,
@@ -897,7 +898,8 @@ class _IosCoreApi implements CoreApi {
     // Snapshot providers before inlining removes the file ones: the
     // provider list must still name them after apply.
     final providers = _providerSnapshot(config, recipe);
-    await _inlineFileProviders(config, recipe, overrides: overrides);
+    final effective = await _prefetchHttpProviders(providers, overrides);
+    await _inlineFileProviders(config, recipe, overrides: effective);
     _resolveOutboundRefs(config);
     _validateComposed(config);
     final mode = config['mode'];
@@ -910,6 +912,91 @@ class _IosCoreApi implements CoreApi {
       config: config,
       providers: providers,
     );
+  }
+
+  /// HTTP providers are fetched by the app (system TLS roots) and
+  /// inlined, instead of letting the tunnel core fetch them during
+  /// config.apply: on a fresh container the core's first fetch runs
+  /// before the tunnel is up, direct, and its bundled roots reject
+  /// the peer certificate ("initial rule provider ... invalid peer
+  /// certificate"), leaving RULE-SET rules empty so traffic falls
+  /// through to MATCH,DIRECT. Cache wins when present; a failed
+  /// download keeps the HTTP provider for the core (no worse than
+  /// before) and never blocks applying the config.
+  Future<Map<String, String>> _prefetchHttpProviders(
+    List<JsonMap> providers,
+    Map<String, String> overrides,
+  ) async {
+    final effective = Map<String, String>.of(overrides);
+    final pending = [
+      for (final def in providers)
+        if ('${def['vehicleType']}' == 'HTTP' &&
+            !effective.containsKey('${def['name']}') &&
+            '${def['url'] ?? ''}'.isNotEmpty)
+          def,
+    ];
+    if (pending.isEmpty) return effective;
+    await Future.wait([
+      for (final def in pending) _prefetchOneProvider(def, effective),
+    ]);
+    return effective;
+  }
+
+  Future<void> _prefetchOneProvider(
+    JsonMap def,
+    Map<String, String> effective,
+  ) async {
+    final name = '${def['name']}';
+    try {
+      String? text;
+      final path = '${def['path'] ?? ''}';
+      if (path.isNotEmpty) {
+        final cached = File(path);
+        if (await cached.exists()) {
+          final cachedText = await cached.readAsString();
+          if (cachedText.trim().isNotEmpty) text = cachedText;
+        }
+      }
+      if (text == null) {
+        final headers = <String, String>{};
+        final definition = def['definition'];
+        if (definition is Map && definition['header'] is Map) {
+          for (final entry in (definition['header'] as Map).entries) {
+            final value = entry.value;
+            headers['${entry.key}'] = value is List
+                ? value.join(', ')
+                : '$value';
+          }
+        }
+        final bytes = await _downloadBytes(
+          '${def['url']}',
+          headers: headers,
+        ).timeout(const Duration(seconds: 25));
+        text = _decodeProviderBytes(name, bytes);
+        _validateProviderContent(def, text);
+        if (path.isNotEmpty) {
+          final file = File(path);
+          await file.parent.create(recursive: true);
+          await file.writeAsBytes(bytes, flush: true);
+        }
+        _providerUpdatedAt[name] = DateTime.now().millisecondsSinceEpoch;
+      }
+      // Inlining expands the payload into the config sent via
+      // providerConfiguration; keep oversized sets on HTTP so the
+      // config cannot blow the channel limit.
+      if (text.length > 4 * 1024 * 1024) {
+        _logDiag('warning', 'provider「$name」过大，保留核心拉取');
+        return;
+      }
+      effective[name] = text;
+    } catch (error) {
+      _logDiag(
+        'warning',
+        'provider「$name」App 侧预下载失败，保留核心拉取：$error',
+        throttleKey: 'prefetch-$name',
+        throttle: const Duration(minutes: 5),
+      );
+    }
   }
 
   List<JsonMap> _providerSnapshot(

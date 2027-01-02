@@ -609,7 +609,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         mark(.configApply)
         await applyConfigWithFallback(
             home: home, profileFile: profileFile,
-            originalYAML: fallbackYAML, levelOne: sanitized,
+            originalYAML: fallbackYAML, rawYAML: deduped.yaml,
+            levelOne: sanitized,
             selection: startupSelection, sniffing: sniffingEnabled
         )
 
@@ -768,7 +769,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 不再排队后续 whole apply，直接走 fallback，避免队列堵死。
     private func applyConfigWithFallback(
         home: URL, profileFile: URL,
-        originalYAML: String, levelOne: SanitizedConfig,
+        originalYAML: String, rawYAML: String, levelOne: SanitizedConfig,
         selection: [String: String], sniffing: Bool
     ) async {
         var applyErrors: [String] = []
@@ -881,6 +882,38 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         } catch {
             noteFailure(level: 3, error: error)
+        }
+
+        // ④ 去注入重试：originalYAML 仍含排除 DIRECT 注入，注入本身
+        // 若被核心拒绝，前三级会连环失败落 MATCH,REJECT 黑洞（勾选
+        // 排除后所有应用无法联网）。以注入前的 rawYAML aggressive
+        // 重试：排除不生效，但其余流量正常，绝不因排除黑洞。
+        if rawYAML != originalYAML {
+            let bare = ConfigSanitizer.process(
+                rawYAML, aggressive: true, sniffing: sniffing)
+            let bareFile = home.appendingPathComponent("profile-bare.yaml")
+            do {
+                try bare.yaml.write(to: bareFile, atomically: true,
+                                    encoding: .utf8)
+                try await attempt(path: bareFile.path, withSelection: [:])
+                stateLock.lock()
+                currentProfilePath = bareFile.path
+                appliedLevel = 4
+                appliedReport = bare.report
+                stateLock.unlock()
+                rescanDNSAfterApply(yaml: bare.yaml, label: "去注入降级")
+                addWarning("排除注入的配置被核心拒绝，已去掉排除与 DNS "
+                    + "改写应用订阅原文：排除暂不生效，其余流量正常，"
+                    + "原因见启动日志")
+                let usableSelection = selection.filter { entry in
+                    bare.usableNames.contains(entry.value)
+                        || entry.value == "DIRECT" || entry.value == "REJECT"
+                }
+                await restoreSelection(usableSelection)
+                return
+            } catch {
+                noteFailure(level: 4, error: error)
+            }
         }
 
         // 仍失败：fallback 保活（fail-closed 优先）。
@@ -4987,8 +5020,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                          "https://doh.pub/dns-query"]),
             ("default-nameserver", ["223.5.5.5", "119.29.29.29"]),
         ]
+        // Excluded domains as apex + wildcard pair, not "+.domain":
+        // the core rejects the "+." filter syntax and with it the
+        // whole config, which dropped every app into the
+        // MATCH,REJECT fallback (no networking at all) as soon as
+        // any exclusion was checked.
         let desiredFilter: [String] = mode == "fake-ip"
-            ? ["*.lan", "*.local"] + excludedDomains.map { "+.\($0)" }
+            ? ["*.lan", "*.local"]
+                + excludedDomains.flatMap { [$0, "*.\($0)"] }
             : []
         let managedKeys = Set(scalars.map { $0.key } + fillLists.map { $0.key }
             + ["fake-ip-range", "fake-ip-filter"])

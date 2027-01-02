@@ -1,5 +1,11 @@
 # HANDOFF
 
+## 2027-01-02 #53 三问题：provider 证书报错+大R角+勾选排除全网断（#53 之后）
+- **provider 报错**：全新容器无缓存，HTTP rule-provider 由扩展核心在 config.apply 期（隧道未起、直连）首拉，核心内置根证书拒 peer（invalid peer certificate），geolocation-!cn 空集→规则落空到 MATCH,DIRECT，出口中国 IP。修：App 侧（系统根证书）预下载 HTTP provider 并内联（缓存优先、并行、25s 超时、>4MB 保留核心拉取、下载失败保留 HTTP 不阻塞），核心不再首拉。
+- **大R角**：dock 侧边距 21、底边距封顶 8 与屏幕大圆角不同心。底边距改与侧边同为 21（不超过系统安全区、下限 12），仪表盘卡片圆角 34→38 近同心。原版 UI 不动。
+- **勾选排除全网断**：fake-ip-filter 注入 `+.域名` 语法被核心整份拒收，且 aggressive 降级源仍含注入，三级连环失败落 MATCH,REJECT 黑洞。修：filter 改域名+`*.域名` 对；apply 加第④级去注入重试（注入前原文 aggressive，排除不生效但不黑洞）。
+- 验证：py_compile、锚点对上游钉版核对；CI 首编+真机复测为准。
+
 ## 2027-01-02 新证书 Bundle ID+底部+快速检测卡片（#52 之后）
 - **签名改回来**：kotiya 新证书描述文件权限全（networkextension 含 packet-tunnel-provider、vpn.api allow-vpn），应用 ID `app.ursamajor7300.green9845`、Team `QSX748BN92`、有效期至 2027-11-22、App Groups `group.fbadc4e0d152b141.1~.5`。主 App Bundle ID 改 `app.ursamajor7300.green9845`、扩展 `app.ursamajor7300.green9845.tunnel`：workflow（txt 与实际 yml 同步）perl 改 ID 与验包断言、tunnel-project.yml、AppDelegate providerBundleIdentifier、apply_overlay CFBundleURLName、扩展 logger/error domain、selfcheck 期望 ID、README 全同步。App Group 签名后不可访问教训不变，通信仍 providerConfiguration/sendProviderMessage，不因新证书有 App Group 改回去。只产未签名 IPA，kotiya 在 ESign 用新证书签，不索要 .p12/密码。不再覆盖 LiveContainer，可与旧包共存；新包数据独立，订阅/配置需重新导入（旧包数据不自动迁移）。
 - **底部**：iOS 27 无小横条但系统仍报底部安全区，#52 跟随安全区留空白带、胶囊浮压最后一张卡。dock 下边距封顶 8（不按版本特判、不预留小横条），insetOf 同源缩小，四页底部 padding 同步，最后一张卡可完整滚出。

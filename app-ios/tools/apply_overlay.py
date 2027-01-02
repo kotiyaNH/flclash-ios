@@ -1246,16 +1246,29 @@ edit("lib/bootstrap.dart",
 
 # Bottom dock margin: the user's iOS 27 has no home indicator,
 # but the system still reports a bottom safe-area inset, so
-# following it verbatim left a blank band under the capsule and
-# the capsule floating over the last card. Cap the margin at a
-# small breathing gap (no version check, no indicator reserve);
-# insetOf derives from the same margin, so every page's bottom
-# padding shrinks in step and the last card scrolls fully clear.
+# following it verbatim left a blank band under the capsule.
+# Capping at 8 fixed the band but broke corner harmony on the
+# large-R screen (iPhone Air): side margin 21, bottom 8, the
+# capsule corner no longer concentric with the screen corner.
+# Match the side edge margin instead (21 on every side, pill
+# radius 31, screen R ~55: 55-21=34, near-concentric), still
+# capped by the reported inset so no indicator reserve returns
+# where the system reports less. insetOf derives from the same
+# margin, so page bottom padding stays in step and the last
+# card scrolls fully clear.
 edit("plugins/prism_ui/lib/navigation_dock.dart",
      "  static double _bottomMarginOf(BuildContext context) =>\n"
      "      math.max(_edgeMargin, MediaQuery.paddingOf(context).bottom);",
      "  static double _bottomMarginOf(BuildContext context) =>\n"
-     "      math.min(8, MediaQuery.paddingOf(context).bottom);")
+     "      math.min(_edgeMargin,\n"
+     "          math.max(12, MediaQuery.paddingOf(context).bottom));")
+
+# Dashboard card corner: 34 at a 16 page margin reads squarer
+# than the large-R screen corner; 38 is near-concentric
+# (screen R ~55 minus margin) without touching layout.
+edit("lib/views/dashboard/style.dart",
+     "  static const mobileCard = 34.0;",
+     "  static const mobileCard = 38.0;")
 
 if failures:
     print("\nFAILED anchors:")
